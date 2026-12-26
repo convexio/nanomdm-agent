@@ -682,6 +682,9 @@ func (e *Engine) SendStatusReport(ctx context.Context, st *State) error {
 				linuxTelemetry["luks-escrow-cert-sha256"] = meta.EscrowCertSHA256
 				linuxTelemetry["luks-device"] = meta.Device
 				linuxTelemetry["luks-keyslot"] = meta.Keyslot
+				if len(meta.Devices) > 0 {
+					linuxTelemetry["luks-device-count"] = len(meta.Devices)
+				}
 				linuxTelemetry["luks-escrowed-at"] = meta.EscrowedAt.Format(time.RFC3339)
 			}
 		}

@@ -4,6 +4,9 @@ All notable changes to `nanomdm-agent` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Multi-LUKS2-volume escrow support (`DetectAllLUKSDevices`, `EscrowMetadata.Devices`, `device.x-linux.luks-device-count`): when `--device` is omitted, `luks-escrow` enrolls and rotates the same 160-bit recovery key atomically across all active LUKS2 volumes on the host (e.g. multi-disk Btrfs-on-LUKS2 pools) with automatic rollback on partial failure and `/dev/tty` passphrase fallback under Secure Boot lockdown.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

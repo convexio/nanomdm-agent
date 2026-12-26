@@ -576,8 +576,17 @@ func cmdStatus(ctx context.Context, args []string) error {
 		fmt.Printf("Crypto Policy:      %s\n", snap.Security.CryptoPolicy)
 	}
 	if escrowMeta != nil {
-		fmt.Printf("LUKS Escrow:        device=%s slot=%d cert=%s rotations=%d\n",
-			escrowMeta.Device, escrowMeta.Keyslot, escrowMeta.EscrowCertSHA256[:12], escrowMeta.RotationCount)
+		if len(escrowMeta.Devices) > 1 {
+			parts := make([]string, 0, len(escrowMeta.Devices))
+			for _, d := range escrowMeta.Devices {
+				parts = append(parts, fmt.Sprintf("%s(slot=%d)", d.Device, d.Keyslot))
+			}
+			fmt.Printf("LUKS Escrow:        devices=%s cert=%s rotations=%d\n",
+				strings.Join(parts, ","), escrowMeta.EscrowCertSHA256[:12], escrowMeta.RotationCount)
+		} else {
+			fmt.Printf("LUKS Escrow:        device=%s slot=%d cert=%s rotations=%d\n",
+				escrowMeta.Device, escrowMeta.Keyslot, escrowMeta.EscrowCertSHA256[:12], escrowMeta.RotationCount)
+		}
 	}
 	return nil
 }
@@ -653,7 +662,7 @@ func cmdLUKSEscrow(ctx context.Context, logger *slog.Logger, args []string) erro
 		EscrowCert: escrowCert,
 		UnlockKey:  unlockKey,
 	})
-	if err != nil && len(unlockKey) == 0 && strings.Contains(err.Error(), "keyring-sealed") {
+	if err != nil && len(unlockKey) == 0 && (strings.Contains(err.Error(), "keyring-sealed") || strings.Contains(err.Error(), "extract active volume key")) {
 		if ttyKey, ttyErr := readPassphraseTTY("Enter existing LUKS2 passphrase: "); ttyErr == nil && len(ttyKey) > 0 {
 			defer func() {
 				for i := range ttyKey {

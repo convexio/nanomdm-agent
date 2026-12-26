@@ -53,16 +53,24 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 	return out, nil
 }
 
-// EscrowMetadata records non-secret state about the currently escrowed LUKS2 recovery keyslot.
+// DeviceSlot tracks one LUKS2 backing device and its dedicated escrow recovery keyslot.
+type DeviceSlot struct {
+	Device     string `json:"device"`
+	MapperName string `json:"mapper_name,omitempty"`
+	Keyslot    int    `json:"keyslot"`
+}
+
+// EscrowMetadata records non-secret state about the currently escrowed LUKS2 recovery keyslot(s).
 type EscrowMetadata struct {
-	Device            string    `json:"device"`
-	MapperName        string    `json:"mapper_name,omitempty"`
-	Keyslot           int       `json:"keyslot"`
-	EscrowCertSHA256  string    `json:"escrow_cert_sha256"`
-	EscrowCertSubject string    `json:"escrow_cert_subject,omitempty"`
-	EscrowedAt        time.Time `json:"escrowed_at"`
-	CMSSHA256         string    `json:"cms_sha256"`
-	RotationCount     int       `json:"rotation_count"`
+	Device            string       `json:"device"`
+	MapperName        string       `json:"mapper_name,omitempty"`
+	Keyslot           int          `json:"keyslot"`
+	Devices           []DeviceSlot `json:"devices,omitempty"`
+	EscrowCertSHA256  string       `json:"escrow_cert_sha256"`
+	EscrowCertSubject string       `json:"escrow_cert_subject,omitempty"`
+	EscrowedAt        time.Time    `json:"escrowed_at"`
+	CMSSHA256         string       `json:"cms_sha256"`
+	RotationCount     int          `json:"rotation_count"`
 }
 
 // GenerateRecoveryKey creates a 160-bit cryptographically random, human-typable recovery key
@@ -194,16 +202,25 @@ type DeviceInfo struct {
 
 // DetectLUKSDevice finds the first LUKS2 backing block device and active dm-crypt mapper name.
 func DetectLUKSDevice(ctx context.Context, runner Runner) (DeviceInfo, error) {
+	devs, err := DetectAllLUKSDevices(ctx, runner)
+	if err != nil {
+		return DeviceInfo{}, err
+	}
+	return devs[0], nil
+}
+
+// DetectAllLUKSDevices finds all LUKS2 backing block devices and their active dm-crypt mapper
+// names, sorted deterministically by device path (important for multi-disk Btrfs/LVM-on-LUKS2).
+func DetectAllLUKSDevices(ctx context.Context, runner Runner) ([]DeviceInfo, error) {
 	if runner == nil {
 		runner = ExecRunner{}
 	}
-	// Check active dm-crypt mappings first so we get both backing device and mapper name.
 	out, err := runner.Run(ctx, "lsblk", "-rn", "-o", "NAME,PATH,TYPE,FSTYPE,PKNAME")
 	if err != nil {
-		return DeviceInfo{}, fmt.Errorf("lsblk: %w", err)
+		return nil, fmt.Errorf("lsblk: %w", err)
 	}
 	var cryptMappers []string
-	var luksBacking string
+	var closedBackings []string
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 3 {
@@ -217,10 +234,12 @@ func DetectLUKSDevice(ctx context.Context, runner Runner) (DeviceInfo, error) {
 		if devType == "crypt" {
 			cryptMappers = append(cryptMappers, name)
 		}
-		if fstype == "crypto_LUKS" && luksBacking == "" {
-			luksBacking = path
+		if fstype == "crypto_LUKS" && path != "" {
+			closedBackings = append(closedBackings, path)
 		}
 	}
+
+	byDevice := make(map[string]DeviceInfo)
 	for _, mapper := range cryptMappers {
 		statusOut, err := runner.Run(ctx, "cryptsetup", "status", mapper)
 		if err != nil {
@@ -238,16 +257,23 @@ func DetectLUKSDevice(ctx context.Context, runner Runner) (DeviceInfo, error) {
 			}
 		}
 		if dev != "" && isLUKS2 {
-			return DeviceInfo{Device: dev, MapperName: mapper}, nil
-		}
-		if dev != "" && luksBacking == "" {
-			luksBacking = dev
+			byDevice[dev] = DeviceInfo{Device: dev, MapperName: mapper}
 		}
 	}
-	if luksBacking != "" {
-		return DeviceInfo{Device: luksBacking}, nil
+	for _, path := range closedBackings {
+		if _, exists := byDevice[path]; !exists {
+			byDevice[path] = DeviceInfo{Device: path}
+		}
 	}
-	return DeviceInfo{}, errors.New("no LUKS2 block device detected")
+	if len(byDevice) == 0 {
+		return nil, errors.New("no LUKS2 block device detected")
+	}
+	devs := make([]DeviceInfo, 0, len(byDevice))
+	for _, d := range byDevice {
+		devs = append(devs, d)
+	}
+	sort.Slice(devs, func(i, j int) bool { return devs[i].Device < devs[j].Device })
+	return devs, nil
 }
 
 // EnrollOptions configures LUKS2 recovery keyslot creation or rotation.
@@ -260,9 +286,11 @@ type EnrollOptions struct {
 	Runner     Runner
 }
 
-// EnrollOrRotate creates a new LUKS2 recovery keyslot on opts.Device, verifies it,
-// removes any previously tracked escrow keyslot (when rotating), CMS-encrypts the new key
-// to opts.EscrowCert, and persists ONLY the encrypted CMS blob and non-secret metadata.
+// EnrollOrRotate creates a new LUKS2 recovery keyslot on opts.Device (or on all detected LUKS2
+// devices when opts.Device is empty, e.g. multi-disk Btrfs-on-LUKS2), verifies every added
+// keyslot before committing, CMS-encrypts the single recovery key to opts.EscrowCert, retires
+// any previously tracked escrow keyslots, and persists ONLY the encrypted CMS blob and
+// non-secret metadata.
 func EnrollOrRotate(ctx context.Context, opts EnrollOptions) ([]byte, *EscrowMetadata, error) {
 	if opts.EscrowCert == nil {
 		return nil, nil, errors.New("escrow certificate is required")
@@ -275,27 +303,20 @@ func EnrollOrRotate(ctx context.Context, opts EnrollOptions) ([]byte, *EscrowMet
 		runner = ExecRunner{}
 	}
 
-	device := opts.Device
-	mapper := opts.MapperName
-	if device == "" {
-		detected, err := DetectLUKSDevice(ctx, runner)
+	var targets []DeviceInfo
+	if opts.Device != "" {
+		targets = []DeviceInfo{{Device: opts.Device, MapperName: opts.MapperName}}
+	} else {
+		detected, err := DetectAllLUKSDevices(ctx, runner)
 		if err != nil {
 			return nil, nil, err
 		}
-		device = detected.Device
-		if mapper == "" {
-			mapper = detected.MapperName
-		}
+		targets = detected
 	}
 
 	_, prevMeta, err := LoadEscrow(opts.StateDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load previous escrow state: %w", err)
-	}
-
-	beforeSlots, err := listLUKS2Keyslots(ctx, runner, device)
-	if err != nil {
-		return nil, nil, fmt.Errorf("inspect LUKS2 keyslots on %s: %w", device, err)
 	}
 
 	recoveryKey, err := GenerateRecoveryKey()
@@ -319,73 +340,150 @@ func EnrollOrRotate(ctx context.Context, opts EnrollOptions) ([]byte, *EscrowMet
 	}
 	defer wipeFile(newKeyFile)
 
+	var unlockFile string
 	if len(opts.UnlockKey) > 0 {
-		unlockFile := filepath.Join(tmpDir, "unlock.key")
+		unlockFile = filepath.Join(tmpDir, "unlock.key")
 		if err := os.WriteFile(unlockFile, opts.UnlockKey, 0o600); err != nil {
 			return nil, nil, fmt.Errorf("write ephemeral unlock key: %w", err)
 		}
 		defer wipeFile(unlockFile)
-		if _, err := runner.Run(ctx, "cryptsetup", "luksAddKey", "--batch-mode", "--key-file", unlockFile, device, newKeyFile); err != nil {
-			return nil, nil, fmt.Errorf("cryptsetup luksAddKey (passphrase): %w", err)
-		}
-	} else {
-		if mapper == "" {
-			detected, detErr := DetectLUKSDevice(ctx, runner)
-			if detErr == nil && detected.Device == device {
-				mapper = detected.MapperName
+	}
+
+	type addedRecord struct {
+		target     DeviceInfo
+		newSlot    int
+		afterSlots map[int]bool
+	}
+	added := make([]addedRecord, 0, len(targets))
+	rollback := func() {
+		for _, rec := range added {
+			if rec.newSlot >= 0 {
+				if unlockFile != "" {
+					_, _ = runner.Run(ctx, "cryptsetup", "luksKillSlot", "--batch-mode", "--key-file", unlockFile, rec.target.Device, strconv.Itoa(rec.newSlot))
+				}
 			}
 		}
-		if mapper == "" {
-			return nil, nil, errors.New("no unlock key supplied and no active dm-crypt mapper found for volume-key rotation")
-		}
-		volKey, err := extractActiveVolumeKey(ctx, runner, mapper)
+	}
+
+	// Phase 1: Add & verify the new recovery keyslot on EVERY target LUKS2 device before
+	// retiring any old keyslots or persisting escrow state.
+	for idx, target := range targets {
+		beforeSlots, err := listLUKS2Keyslots(ctx, runner, target.Device)
 		if err != nil {
-			return nil, nil, fmt.Errorf("extract active volume key for %s (supply --unlock-key-file or FileVaultUnlock.Password if kernel restricts dmsetup --showkeys): %w", mapper, err)
+			rollback()
+			return nil, nil, fmt.Errorf("inspect LUKS2 keyslots on %s: %w", target.Device, err)
 		}
-		defer zeroBytes(volKey)
-		volKeyFile := filepath.Join(tmpDir, "volume.key")
-		if err := os.WriteFile(volKeyFile, volKey, 0o600); err != nil {
-			return nil, nil, fmt.Errorf("write ephemeral volume key: %w", err)
+
+		if unlockFile != "" {
+			if _, err := runner.Run(ctx, "cryptsetup", "luksAddKey", "--batch-mode", "--key-file", unlockFile, target.Device, newKeyFile); err != nil {
+				rollback()
+				return nil, nil, fmt.Errorf("cryptsetup luksAddKey (passphrase) on %s: %w", target.Device, err)
+			}
+		} else {
+			mapper := target.MapperName
+			if mapper == "" {
+				if allDevs, detErr := DetectAllLUKSDevices(ctx, runner); detErr == nil {
+					for _, d := range allDevs {
+						if d.Device == target.Device {
+							mapper = d.MapperName
+							break
+						}
+					}
+				}
+			}
+			if mapper == "" {
+				rollback()
+				return nil, nil, fmt.Errorf("no unlock key supplied and no active dm-crypt mapper found for %s", target.Device)
+			}
+			volKey, err := extractActiveVolumeKey(ctx, runner, mapper)
+			if err != nil {
+				rollback()
+				return nil, nil, fmt.Errorf("extract active volume key for %s (supply --unlock-key-file or FileVaultUnlock.Password if kernel restricts dmsetup --showkeys): %w", mapper, err)
+			}
+			volKeyFile := filepath.Join(tmpDir, fmt.Sprintf("volume-%d.key", idx))
+			if err := os.WriteFile(volKeyFile, volKey, 0o600); err != nil {
+				zeroBytes(volKey)
+				rollback()
+				return nil, nil, fmt.Errorf("write ephemeral volume key: %w", err)
+			}
+			zeroBytes(volKey)
+			_, addErr := runner.Run(ctx, "cryptsetup", "luksAddKey", "--batch-mode", "--volume-key-file", volKeyFile, target.Device, newKeyFile)
+			wipeFile(volKeyFile)
+			if addErr != nil {
+				rollback()
+				return nil, nil, fmt.Errorf("cryptsetup luksAddKey (volume key) on %s: %w", target.Device, addErr)
+			}
+			target.MapperName = mapper
 		}
-		defer wipeFile(volKeyFile)
-		if _, err := runner.Run(ctx, "cryptsetup", "luksAddKey", "--batch-mode", "--volume-key-file", volKeyFile, device, newKeyFile); err != nil {
-			return nil, nil, fmt.Errorf("cryptsetup luksAddKey (volume key): %w", err)
+
+		if _, err := runner.Run(ctx, "cryptsetup", "open", "--test-passphrase", "--batch-mode", "--key-file", newKeyFile, target.Device); err != nil {
+			rollback()
+			return nil, nil, fmt.Errorf("verify new LUKS2 recovery keyslot on %s: %w", target.Device, err)
 		}
+
+		afterSlots, err := listLUKS2Keyslots(ctx, runner, target.Device)
+		if err != nil {
+			rollback()
+			return nil, nil, fmt.Errorf("re-read LUKS2 keyslots on %s: %w", target.Device, err)
+		}
+		newSlot := findAddedSlot(beforeSlots, afterSlots)
+		added = append(added, addedRecord{
+			target:     target,
+			newSlot:    newSlot,
+			afterSlots: afterSlots,
+		})
 	}
 
-	// Verify the new keyslot actually unlocks the LUKS2 header before committing or retiring any old slot.
-	if _, err := runner.Run(ctx, "cryptsetup", "open", "--test-passphrase", "--batch-mode", "--key-file", newKeyFile, device); err != nil {
-		return nil, nil, fmt.Errorf("verify new LUKS2 recovery keyslot: %w", err)
-	}
-
-	afterSlots, err := listLUKS2Keyslots(ctx, runner, device)
-	if err != nil {
-		return nil, nil, fmt.Errorf("re-read LUKS2 keyslots: %w", err)
-	}
-	newSlot := findAddedSlot(beforeSlots, afterSlots)
-
-	// Encrypt recovery key to the escrow certificate BEFORE removing any old slot.
+	// Phase 2: Encrypt recovery key to the escrow certificate BEFORE removing any old slots.
 	cmsDER, err := EncryptRecoveryKeyCMS(recoveryKey, opts.EscrowCert)
 	if err != nil {
+		rollback()
 		return nil, nil, fmt.Errorf("encrypt recovery key CMS: %w", err)
 	}
 
+	// Phase 3: Retire previous tracked escrow keyslots across all target devices.
+	prevSlotsByDev := make(map[string]int)
+	if prevMeta != nil {
+		if len(prevMeta.Devices) > 0 {
+			for _, d := range prevMeta.Devices {
+				if d.Device != "" && d.Keyslot >= 0 {
+					prevSlotsByDev[d.Device] = d.Keyslot
+				}
+			}
+		} else if prevMeta.Device != "" && prevMeta.Keyslot >= 0 {
+			prevSlotsByDev[prevMeta.Device] = prevMeta.Keyslot
+		}
+	}
+
 	rotCount := 1
-	if prevMeta != nil && prevMeta.Device == device && prevMeta.Keyslot >= 0 && prevMeta.Keyslot != newSlot {
-		rotCount = prevMeta.RotationCount + 1
-		if _, ok := afterSlots[prevMeta.Keyslot]; ok {
-			if _, killErr := runner.Run(ctx, "cryptsetup", "luksKillSlot", "--batch-mode", "--key-file", newKeyFile, device, strconv.Itoa(prevMeta.Keyslot)); killErr != nil {
-				return nil, nil, fmt.Errorf("retire previous escrow keyslot %d: %w", prevMeta.Keyslot, killErr)
+	rotatedAny := false
+	enrolledSlots := make([]DeviceSlot, 0, len(added))
+	for _, rec := range added {
+		if oldSlot, hadPrev := prevSlotsByDev[rec.target.Device]; hadPrev && oldSlot >= 0 && oldSlot != rec.newSlot {
+			rotatedAny = true
+			if _, stillPresent := rec.afterSlots[oldSlot]; stillPresent {
+				if _, killErr := runner.Run(ctx, "cryptsetup", "luksKillSlot", "--batch-mode", "--key-file", newKeyFile, rec.target.Device, strconv.Itoa(oldSlot)); killErr != nil {
+					return nil, nil, fmt.Errorf("retire previous escrow keyslot %d on %s: %w", oldSlot, rec.target.Device, killErr)
+				}
 			}
 		}
+		enrolledSlots = append(enrolledSlots, DeviceSlot{
+			Device:     rec.target.Device,
+			MapperName: rec.target.MapperName,
+			Keyslot:    rec.newSlot,
+		})
+	}
+	if rotatedAny && prevMeta != nil {
+		rotCount = prevMeta.RotationCount + 1
 	}
 
 	certSum := sha256.Sum256(opts.EscrowCert.Raw)
 	cmsSum := sha256.Sum256(cmsDER)
 	meta := &EscrowMetadata{
-		Device:            device,
-		MapperName:        mapper,
-		Keyslot:           newSlot,
+		Device:            enrolledSlots[0].Device,
+		MapperName:        enrolledSlots[0].MapperName,
+		Keyslot:           enrolledSlots[0].Keyslot,
+		Devices:           enrolledSlots,
 		EscrowCertSHA256:  hex.EncodeToString(certSum[:]),
 		EscrowCertSubject: opts.EscrowCert.Subject.String(),
 		EscrowedAt:        time.Now().UTC(),
