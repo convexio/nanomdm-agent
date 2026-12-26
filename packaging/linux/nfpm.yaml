@@ -29,6 +29,18 @@ contents:
     dst: /usr/lib/systemd/system-preset/80-nanomdm-agent.preset
     file_info:
       mode: 0644
+  - src: packaging/desktop/nanomdm-agent-mime.xml
+    dst: /usr/share/mime/packages/nanomdm-agent.xml
+    file_info:
+      mode: 0644
+  - src: packaging/desktop/de.convexio.nanomdm-agent.desktop
+    dst: /usr/share/applications/de.convexio.nanomdm-agent.desktop
+    file_info:
+      mode: 0644
+  - src: packaging/desktop/de.convexio.nanomdm-agent.policy
+    dst: /usr/share/polkit-1/actions/de.convexio.nanomdm-agent.policy
+    file_info:
+      mode: 0644
   - dst: /var/lib/nanomdm-agent
     type: dir
     file_info:

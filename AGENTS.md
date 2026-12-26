@@ -4,13 +4,14 @@
 
 ## Architecture
 
-- `cmd/nanomdm-agent/` — thin CLI entrypoint (`enroll`, `sync`, `daemon`, `status`, `unenroll`, `version`).
-- `internal/config/` — agent configuration (`0600` JSON) and Apple `.mobileconfig` enrollment profile parser (`com.apple.security.scep` + `com.apple.mdm`).
+- `cmd/nanomdm-agent/` — thin CLI entrypoint (`enroll`, `enroll-gui`, `sync`, `daemon`, `status`, `renew`, `luks-escrow`, `unenroll`, `version`).
+- `internal/config/` — agent configuration (`0600` JSON) and Apple `.mobileconfig` enrollment profile parser (`com.apple.security.scep` + `com.apple.mdm`, metadata, and PKCS#7 CMS signature verification).
+- `internal/desktop/` — unprivileged desktop enrollment flow (`enroll-gui`: `zenity`/`kdialog`/TTY confirmation dialogs, `run0 --pipe`/`pkexec` escalation, Flatpak-safe `stdin` profile piping).
 - `internal/identity/` — stable host identity (`UDID` from DMI `product_uuid` / `/etc/machine-id`, `SerialNumber`), X.509 keypair/certificate persistence (`crypto.Signer`), and SCEP enrollment client.
 - `internal/mdmclient/` — Apple MDM HTTP transport over NanoMDM `/mdm` (PKCS#7 detached CMS `Mdm-Signature` and mTLS support, check-in messages, command loop, and `/authproxy/` authenticated artifact fetch).
 - `internal/ddm/` — Declarative Device Management sync engine for KMFDDM (`tokens`, `declaration-items`, `declaration/<type>/<id>`, `status`, local convergence state, activation/shard evaluation).
 - `internal/platform/` — Linux inventory & security collectors (OS/platform ID, DMI, LUKS2, SELinux/AppArmor LSM, Secure Boot, `firewalld`/`ufw`/`nftables`, FIPS mode, `crypto-policies`, `bootc`, RPM/DEB/Pacman/Flatpak) and declarative/command actuators (auto-detected distro CA trust anchors with `restorecon`, `services.configuration-files` bundles for `dconf`/`NetworkManager`/`systemd-resolved`/`crypto-policies`, guarded lifecycle commands).
-- `packaging/systemd/` & `packaging/linux/` — `systemd` service/timer, `tmpfiles.d`, `80-nanomdm-agent.preset`, `nfpm` packaging config, and `Containerfile` (`scratch` OCI image for `bootc` / `secureblue` layering).
+- `packaging/systemd/`, `packaging/linux/`, & `packaging/desktop/` — `systemd` service/timer, `tmpfiles.d`, `80-nanomdm-agent.preset`, XDG MIME/desktop/Polkit integration for `.mobileconfig`, `nfpm` packaging config, and `Containerfile` (`scratch` OCI image for `bootc` / `secureblue` layering).
 - `hack/lima/` & `hack/secureblue/` — Fedora, RHEL-family (EL9/EL10), Ubuntu, Debian, Arch Linux, and `secureblue` (LUKS2 + `bootc` OCI layering) VM E2E harnesses.
 
 ## Toolchain & Quality Gates

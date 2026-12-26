@@ -107,6 +107,9 @@ func main() {
 	timerData := mustRead(filepath.Join(*repoRoot, "packaging/systemd/nanomdm-agent.timer"))
 	tmpfilesData := mustRead(filepath.Join(*repoRoot, "packaging/linux/nanomdm-agent.tmpfiles"))
 	presetData := mustRead(filepath.Join(*repoRoot, "packaging/linux/nanomdm-agent.preset"))
+	mimeData := mustRead(filepath.Join(*repoRoot, "packaging/desktop/nanomdm-agent-mime.xml"))
+	desktopData := mustRead(filepath.Join(*repoRoot, "packaging/desktop/de.convexio.nanomdm-agent.desktop"))
+	polkitData := mustRead(filepath.Join(*repoRoot, "packaging/desktop/de.convexio.nanomdm-agent.policy"))
 
 	blobsDir := filepath.Join(*outDir, "blobs", "sha256")
 	if err := os.RemoveAll(*outDir); err != nil {
@@ -153,6 +156,15 @@ func main() {
 			{path: "usr/lib/systemd/system-preset/80-nanomdm-agent.preset", mode: 0o644, data: presetData},
 			{path: "usr/lib/tmpfiles.d/", mode: 0o755, dir: true},
 			{path: "usr/lib/tmpfiles.d/nanomdm-agent.conf", mode: 0o644, data: tmpfilesData},
+			{path: "usr/share/", mode: 0o755, dir: true},
+			{path: "usr/share/applications/", mode: 0o755, dir: true},
+			{path: "usr/share/applications/de.convexio.nanomdm-agent.desktop", mode: 0o644, data: desktopData},
+			{path: "usr/share/mime/", mode: 0o755, dir: true},
+			{path: "usr/share/mime/packages/", mode: 0o755, dir: true},
+			{path: "usr/share/mime/packages/nanomdm-agent.xml", mode: 0o644, data: mimeData},
+			{path: "usr/share/polkit-1/", mode: 0o755, dir: true},
+			{path: "usr/share/polkit-1/actions/", mode: 0o755, dir: true},
+			{path: "usr/share/polkit-1/actions/de.convexio.nanomdm-agent.policy", mode: 0o644, data: polkitData},
 		}
 
 		tarBytes := buildDeterministicTar(entries)
