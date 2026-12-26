@@ -52,7 +52,7 @@ Native packages (`.rpm`, `.deb`, `.pkg.tar.zst`) and the `ghcr.io/convexio/nanom
 For `bootc` / `secureblue` custom images, refresh the MIME & desktop caches during image build:
 
 ```dockerfile
-COPY --from=ghcr.io/convexio/nanomdm-agent:0.4.0 /usr/ /usr/
+COPY --from=ghcr.io/convexio/nanomdm-agent:0.4.1 /usr/ /usr/
 RUN systemctl enable nanomdm-agent.timer \
  && update-mime-database /usr/share/mime \
  && update-desktop-database /usr/share/applications
@@ -63,7 +63,7 @@ RUN systemctl enable nanomdm-agent.timer \
 Releases publish a Cosign-signed, multi-arch (`linux/amd64` + `linux/arm64`) minimal `scratch` OCI image to **`ghcr.io/convexio/nanomdm-agent`** (`~8.5 MB`, UID `10001`) carrying `/usr/bin/nanomdm-agent`, the hardened `systemd` service & timer, `tmpfiles.d` (`0700 /var/lib/nanomdm-agent`), and `80-nanomdm-agent.preset`. Layer it into any `bootc`, Fedora Atomic, RHEL Image Mode, or `secureblue` Containerfile in two lines:
 
 ```dockerfile
-COPY --from=ghcr.io/convexio/nanomdm-agent:0.4.0 /usr/ /usr/
+COPY --from=ghcr.io/convexio/nanomdm-agent:0.4.1 /usr/ /usr/
 RUN systemctl enable nanomdm-agent.timer
 ```
 
@@ -75,7 +75,7 @@ Both the multi-arch OCI image (index + per-arch `amd64`/`arm64` manifests) and r
 
 ```bash
 # Verify multi-arch OCI image (or any pinned @sha256: digest)
-cosign verify --key cosign.pub ghcr.io/convexio/nanomdm-agent:0.4.0
+cosign verify --key cosign.pub ghcr.io/convexio/nanomdm-agent:0.4.1
 
 # Verify release checksums bundle
 cosign verify-blob --key cosign.pub --bundle SHA256SUMS.txt.cosign.bundle SHA256SUMS.txt
