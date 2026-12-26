@@ -5,19 +5,147 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/convexio/nanomdm-agent/internal/config"
 )
 
 // ErrCancelled is returned when the user cancels the enrollment dialog.
 var ErrCancelled = errors.New("enrollment cancelled by user")
+
+// TargetKind describes whether an enrollment input is a local file or a remote HTTPS URL.
+type TargetKind int
+
+const (
+	TargetFile TargetKind = iota
+	TargetRemoteURL
+)
+
+// Target represents a validated local file path or remote profile URL parsed from a file path,
+// file:// URI, https:// URL, or nanomdm-enroll:// custom scheme URI.
+type Target struct {
+	Kind      TargetKind
+	LocalPath string
+	RemoteURL string
+	Host      string
+}
+
+// ParseEnrollmentTarget parses a file path, file:// URI, https:// URL, or
+// nanomdm-enroll://enroll?url=https://... URI with strict scheme validation.
+func ParseEnrollmentTarget(input string, allowInsecureHTTP bool) (*Target, error) {
+	raw := strings.TrimSpace(input)
+	if raw == "" {
+		return nil, errors.New("profile path or URI is required")
+	}
+
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.HasPrefix(lower, "nanomdm-enroll://"):
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid nanomdm-enroll URI: %w", err)
+		}
+		remote := strings.TrimSpace(u.Query().Get("url"))
+		if remote == "" {
+			return nil, errors.New("nanomdm-enroll URI is missing required 'url' query parameter")
+		}
+		return validateRemoteProfileURL(remote, allowInsecureHTTP)
+
+	case strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://"):
+		return validateRemoteProfileURL(raw, allowInsecureHTTP)
+
+	case strings.HasPrefix(lower, "file://"):
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid file URI: %w", err)
+		}
+		if u.Host != "" && u.Host != "localhost" {
+			return nil, fmt.Errorf("unsupported remote file URI host %q", u.Host)
+		}
+		if u.Path == "" {
+			return nil, errors.New("empty file URI path")
+		}
+		return &Target{Kind: TargetFile, LocalPath: u.Path}, nil
+
+	case hasURIScheme(raw):
+		u, _ := url.Parse(raw)
+		scheme := ""
+		if u != nil {
+			scheme = u.Scheme
+		}
+		return nil, fmt.Errorf("unsupported enrollment URI scheme %q (expected file, https, or nanomdm-enroll)", scheme)
+
+	default:
+		return &Target{Kind: TargetFile, LocalPath: raw}, nil
+	}
+}
+
+func hasURIScheme(raw string) bool {
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return false
+	}
+	if slash := strings.IndexByte(raw, '/'); slash >= 0 && slash < colon {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := raw[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateRemoteProfileURL(raw string, allowInsecureHTTP bool) (*Target, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid remote profile URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(allowInsecureHTTP && scheme == "http") {
+		return nil, fmt.Errorf("remote enrollment URL must use https:// (got %q)", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, errors.New("remote enrollment URL is missing hostname")
+	}
+	if u.User != nil {
+		return nil, errors.New("remote enrollment URL must not embed userinfo credentials")
+	}
+	return &Target{
+		Kind:      TargetRemoteURL,
+		RemoteURL: u.String(),
+		Host:      u.Host,
+	}, nil
+}
+
+// RedactURLForDisplay strips query values and fragments so one-time enrollment tokens are not
+// shown verbatim in dialogs or logs while preserving scheme, host, and path.
+func RedactURLForDisplay(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
 
 // Prompter abstracts native desktop dialogs (zenity, kdialog) or a terminal fallback.
 type Prompter interface {
@@ -27,27 +155,32 @@ type Prompter interface {
 	ShowError(ctx context.Context, title, body string) error
 }
 
-// Escalator runs a privileged nanomdm-agent enroll invocation with profile bytes piped over stdin.
+// Escalator runs a privileged nanomdm-agent subcommand with optional stdin bytes.
 type Escalator interface {
-	RunEnroll(ctx context.Context, agentBin string, args []string, profileStdin []byte) (output string, err error)
+	RunEnroll(ctx context.Context, agentBin string, args []string, stdinBytes []byte) (output string, err error)
 }
 
 // Options configures RunEnrollGUI.
 type Options struct {
-	ProfilePath   string
-	AgentBin      string
-	StateDir      string
-	Topic         string
-	RequireSigned bool
-	Force         bool
-	Roots         *x509.CertPool
-	Prompter      Prompter
-	Escalator     Escalator
-	Notify        func(ctx context.Context, title, body string)
+	ProfilePath       string
+	AgentBin          string
+	StateDir          string
+	Topic             string
+	RequireSigned     bool
+	Force             bool
+	EscrowLUKS        bool
+	AllowInsecureHTTP bool
+	Roots             *x509.CertPool
+	HTTPClient        *http.Client
+	Prompter          Prompter
+	Escalator         Escalator
+	Notify            func(ctx context.Context, title, body string)
 }
 
-// RunEnrollGUI guides a desktop user through reviewing and confirming a .mobileconfig
-// profile in user space, then escalates via run0/pkexec to execute enrollment as root.
+// RunEnrollGUI guides a desktop user through opening a local .mobileconfig file or a
+// nanomdm-enroll:// / https:// enrollment URL in user space, reviewing profile metadata and
+// signature verification, escalating via run0/pkexec to enroll, and optionally escrowing a
+// LUKS2 disk recovery key in the same wizard.
 func RunEnrollGUI(ctx context.Context, opts Options) error {
 	prompter := opts.Prompter
 	if prompter == nil {
@@ -58,18 +191,48 @@ func RunEnrollGUI(ctx context.Context, opts Options) error {
 		escalator = NewSystemEscalator()
 	}
 
-	if strings.TrimSpace(opts.ProfilePath) == "" {
-		msg := "No .mobileconfig file was provided.\n\nOpen a .mobileconfig file from your file manager or pass its path to `nanomdm-agent enroll-gui <file.mobileconfig>`."
+	target, err := ParseEnrollmentTarget(opts.ProfilePath, opts.AllowInsecureHTTP)
+	if err != nil {
+		msg := fmt.Sprintf("Cannot open enrollment target:\n\n%v\n\nOpen a .mobileconfig file or a nanomdm-enroll:// link to enroll this device.", err)
 		_ = prompter.ShowError(ctx, "NanoMDM Enrollment", msg)
-		return errors.New("profile path is required")
+		return err
 	}
 
-	// Read the profile in the unprivileged desktop session so Flatpak browser FUSE paths
-	// (/run/user/$UID/doc/...) work seamlessly before escalating to root.
-	raw, err := os.ReadFile(opts.ProfilePath)
-	if err != nil {
-		_ = prompter.ShowError(ctx, "Unable to Open Enrollment Profile", fmt.Sprintf("Could not read %s:\n\n%v", opts.ProfilePath, err))
-		return fmt.Errorf("read profile: %w", err)
+	var (
+		raw        []byte
+		sourceName string
+	)
+	switch target.Kind {
+	case TargetRemoteURL:
+		// Confirm the exact remote hostname BEFORE sending any network request to prevent
+		// drive-by nanomdm-enroll:// links from silently probing arbitrary hosts.
+		fetchMsg := fmt.Sprintf(
+			"Download an MDM enrollment profile from:\n\nHost: %s\nURL: %s\n\nThe profile will be downloaded into memory and shown for your review before any changes are made.",
+			target.Host, RedactURLForDisplay(target.RemoteURL),
+		)
+		ok, confirmErr := prompter.Confirm(ctx, "Download Enrollment Profile", fetchMsg, "Download & Review", "Cancel")
+		if confirmErr != nil {
+			return confirmErr
+		}
+		if !ok {
+			return ErrCancelled
+		}
+		raw, err = fetchRemoteProfile(ctx, opts.HTTPClient, target.RemoteURL)
+		if err != nil {
+			_ = prompter.ShowError(ctx, "Unable to Download Profile", fmt.Sprintf("Could not download enrollment profile from %s:\n\n%v", target.Host, err))
+			return fmt.Errorf("fetch remote profile: %w", err)
+		}
+		sourceName = target.Host
+
+	case TargetFile:
+		// Read the profile in the unprivileged desktop session so Flatpak browser FUSE paths
+		// (/run/user/$UID/doc/...) work seamlessly before escalating to root.
+		raw, err = os.ReadFile(target.LocalPath)
+		if err != nil {
+			_ = prompter.ShowError(ctx, "Unable to Open Enrollment Profile", fmt.Sprintf("Could not read %s:\n\n%v", target.LocalPath, err))
+			return fmt.Errorf("read profile: %w", err)
+		}
+		sourceName = target.LocalPath
 	}
 
 	ep, err := config.ParseMobileConfigWithRoots(raw, opts.Roots)
@@ -84,7 +247,7 @@ func RunEnrollGUI(ctx context.Context, opts Options) error {
 		return errors.New("profile signature verification required")
 	}
 
-	summary := FormatReviewSummary(ep, opts.ProfilePath)
+	summary := FormatReviewSummary(ep, sourceName)
 	ok, err := prompter.Confirm(ctx, "Enroll Device in NanoMDM", summary, "Enroll Device", "Cancel")
 	if err != nil {
 		return err
@@ -161,26 +324,119 @@ func RunEnrollGUI(ctx context.Context, opts Options) error {
 		return fmt.Errorf("privileged enroll: %w", err)
 	}
 
-	// Offer to remove the downloaded .mobileconfig if it contained a plaintext SCEP challenge
-	// and resides in a writable location under the user's home directory.
-	if ep.SCEPChallenge != "" && isRemovableUserDownload(opts.ProfilePath) {
+	// Offer one-flow LUKS2 recovery key escrow when the host uses LUKS2, an escrow certificate
+	// is already present (embedded in the enrollment profile or delivered during initial sync),
+	// and the volume has not been escrowed yet.
+	luksEscrowed := false
+	if opts.EscrowLUKS || detectLUKSEscrowReady(out) {
+		luksEscrowed = maybeEscrowLUKS(ctx, prompter, escalator, agentBin, opts.StateDir, ep.ServerURL)
+	}
+
+	// Offer to remove the downloaded .mobileconfig if it was a local file containing a plaintext
+	// SCEP challenge under the user's home directory.
+	if target.Kind == TargetFile && ep.SCEPChallenge != "" && isRemovableUserDownload(target.LocalPath) {
 		rmOK, rmErr := prompter.Confirm(ctx, "Remove Downloaded Profile?",
 			fmt.Sprintf("This device is now enrolled with %s.\n\nThe file %s contains an embedded SCEP enrollment challenge. Delete it now?",
-				ep.ServerURL, opts.ProfilePath),
+				ep.ServerURL, target.LocalPath),
 			"Delete File", "Keep File")
 		if rmErr == nil && rmOK {
-			_ = os.Remove(opts.ProfilePath)
+			_ = os.Remove(target.LocalPath)
 		}
 	}
 
 	doneMsg := fmt.Sprintf("This device is now enrolled in NanoMDM and periodic sync is enabled.\n\nServer: %s", ep.ServerURL)
+	notifyBody := fmt.Sprintf("Enrolled with %s", ep.ServerURL)
+	if luksEscrowed {
+		doneMsg += "\nLUKS2 Disk Recovery Key: Escrowed to MDM"
+		notifyBody += " (LUKS2 recovery key escrowed)"
+	}
 	if opts.Notify != nil {
-		opts.Notify(ctx, "NanoMDM Enrollment Complete", fmt.Sprintf("Enrolled with %s", ep.ServerURL))
+		opts.Notify(ctx, "NanoMDM Enrollment Complete", notifyBody)
 	} else {
-		sendDesktopNotification(ctx, "NanoMDM Enrollment Complete", fmt.Sprintf("Enrolled with %s", ep.ServerURL))
+		sendDesktopNotification(ctx, "NanoMDM Enrollment Complete", notifyBody)
 	}
 	_ = prompter.ShowInfo(ctx, "Enrollment Complete", doneMsg)
 	return nil
+}
+
+func maybeEscrowLUKS(ctx context.Context, prompter Prompter, escalator Escalator, agentBin, stateDir, serverURL string) bool {
+	escrowPrompt := fmt.Sprintf(
+		"This workstation uses LUKS2 disk encryption and an MDM recovery key escrow certificate from %s is ready.\n\nCreate a dedicated LUKS2 recovery keyslot and escrow it to MDM now?",
+		serverURL,
+	)
+	ok, err := prompter.Confirm(ctx, "Escrow LUKS2 Disk Recovery Key?", escrowPrompt, "Escrow Recovery Key", "Skip for Now")
+	if err != nil || !ok {
+		return false
+	}
+
+	passphrase, ok, err := prompter.PromptPassword(ctx, "LUKS2 Disk Unlock Passphrase",
+		"Enter your current disk encryption passphrase to authorize adding a recovery keyslot:")
+	if err != nil || !ok || passphrase == "" {
+		return false
+	}
+
+	luksArgs := []string{"luks-escrow", "--unlock-key-file", "-", "--sync"}
+	if stateDir != "" {
+		luksArgs = append(luksArgs, "--state-dir", stateDir)
+	}
+	out, err := escalator.RunEnroll(ctx, agentBin, luksArgs, []byte(passphrase+"\n"))
+	if err != nil {
+		detail := strings.TrimSpace(out)
+		if detail != "" {
+			detail = "\n\nDetails:\n" + tailLines(detail, 8)
+		}
+		_ = prompter.ShowError(ctx, "LUKS2 Escrow Skipped",
+			fmt.Sprintf("Enrollment succeeded, but LUKS2 recovery key escrow failed (you can retry later with `nanomdm-agent luks-escrow`):\n\n%v%s", err, detail))
+		return false
+	}
+	return true
+}
+
+func detectLUKSEscrowReady(enrollOutput string) bool {
+	scanner := bufio.NewScanner(strings.NewReader(enrollOutput))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var rec struct {
+			Msg             string `json:"msg"`
+			LUKSEscrowReady bool   `json:"luks_escrow_ready"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.Msg == "activation complete" && rec.LUKSEscrowReady {
+			return true
+		}
+	}
+	return false
+}
+
+func fetchRemoteProfile(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/x-apple-aspen-config, application/octet-stream")
+	req.Header.Set("User-Agent", "nanomdm-agent/desktop")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from enrollment server", resp.StatusCode)
+	}
+	const maxProfileBytes = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProfileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxProfileBytes {
+		return nil, errors.New("enrollment profile exceeds 4 MiB limit")
+	}
+	return body, nil
 }
 
 // FormatSignatureStatus returns a concise human-readable verification badge for a profile.
@@ -206,11 +462,11 @@ func FormatSignatureStatus(ep *config.EnrollmentProfile) string {
 }
 
 // FormatReviewSummary builds the plain-text review prompt displayed before enrollment.
-func FormatReviewSummary(ep *config.EnrollmentProfile, profilePath string) string {
+func FormatReviewSummary(ep *config.EnrollmentProfile, profileSource string) string {
 	var b strings.Builder
 	name := ep.DisplayName
 	if name == "" {
-		name = filepath.Base(profilePath)
+		name = filepath.Base(profileSource)
 	}
 	fmt.Fprintf(&b, "Profile: %s\n", name)
 	if ep.Organization != "" {
@@ -418,7 +674,7 @@ func (t *TerminalPrompter) ShowError(_ context.Context, title, body string) erro
 	return nil
 }
 
-// SystemEscalator invokes nanomdm-agent enroll directly as root, or escalates via run0 --pipe
+// SystemEscalator invokes nanomdm-agent directly as root, or escalates via run0 --pipe
 // (SUID-free Polkit on Fedora 41+/secureblue/Arch/RHEL 10) falling back to pkexec.
 type SystemEscalator struct {
 	Run0Bin   string
@@ -437,35 +693,39 @@ func NewSystemEscalator() *SystemEscalator {
 	}
 }
 
-// BuildCommand returns the executable and argv used to run privileged enrollment.
-func (s *SystemEscalator) BuildCommand(agentBin string, enrollArgs []string) (string, []string, error) {
+// BuildCommand returns the executable and argv used to run privileged enrollment or LUKS escrow.
+func (s *SystemEscalator) BuildCommand(agentBin string, agentArgs []string) (string, []string, error) {
 	euidFn := s.EUID
 	if euidFn == nil {
 		euidFn = os.Geteuid
 	}
 	if euidFn() == 0 {
-		return agentBin, enrollArgs, nil
+		return agentBin, agentArgs, nil
 	}
 	if s.Run0Bin != "" {
-		args := []string{"--pipe", "--description=Enroll device in NanoMDM", agentBin}
-		args = append(args, enrollArgs...)
+		desc := "Enroll device in NanoMDM"
+		if len(agentArgs) > 0 && agentArgs[0] == "luks-escrow" {
+			desc = "Escrow LUKS2 recovery key in NanoMDM"
+		}
+		args := []string{"--pipe", "--description=" + desc, agentBin}
+		args = append(args, agentArgs...)
 		return s.Run0Bin, args, nil
 	}
 	if s.PkexecBin != "" {
 		args := []string{agentBin}
-		args = append(args, enrollArgs...)
+		args = append(args, agentArgs...)
 		return s.PkexecBin, args, nil
 	}
-	return "", nil, errors.New("neither run0 nor pkexec was found on PATH; run `nanomdm-agent enroll` as root")
+	return "", nil, errors.New("neither run0 nor pkexec was found on PATH; run `nanomdm-agent` as root")
 }
 
-func (s *SystemEscalator) RunEnroll(ctx context.Context, agentBin string, enrollArgs []string, profileStdin []byte) (string, error) {
-	bin, args, err := s.BuildCommand(agentBin, enrollArgs)
+func (s *SystemEscalator) RunEnroll(ctx context.Context, agentBin string, agentArgs []string, stdinBytes []byte) (string, error) {
+	bin, args, err := s.BuildCommand(agentBin, agentArgs)
 	if err != nil {
 		return "", err
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Stdin = bytes.NewReader(profileStdin)
+	cmd.Stdin = bytes.NewReader(stdinBytes)
 	var combined bytes.Buffer
 	cmd.Stdout = &combined
 	cmd.Stderr = &combined

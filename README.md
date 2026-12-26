@@ -41,11 +41,13 @@ podman build -f Containerfile -t nanomdm-agent:local .
 
 ## Desktop `.mobileconfig` Enrollment (GNOME / KDE / `secureblue`)
 
-Native packages (`.rpm`, `.deb`, `.pkg.tar.zst`) and the `ghcr.io/convexio/nanomdm-agent` OCI layer install Freedesktop XDG integration for `application/x-apple-aspen-config` (`*.mobileconfig`) and a Polkit policy:
+Native packages (`.rpm`, `.deb`, `.pkg.tar.zst`) and the `ghcr.io/convexio/nanomdm-agent` OCI layer install Freedesktop XDG integration for `application/x-apple-aspen-config` (`*.mobileconfig`), the custom **`nanomdm-enroll://`** browser URL scheme, and a Polkit policy:
 
-- Double-clicking an `enroll.mobileconfig` file in GNOME Files / KDE Dolphin — or clicking **Open** after downloading it in Firefox/Chrome (including Flatpak browsers via XDG Desktop Portal) — launches `nanomdm-agent enroll-gui <file>` as the unprivileged desktop user.
-- `enroll-gui` parses the profile and verifies any PKCS#7/CMS signature against system CA roots (`Signed & Verified` vs `Unsigned / Untrusted` warning), displays the organization and target MDM/SCEP URLs for confirmation, prompts for a SCEP challenge if not embedded, and then pipes the profile over `stdin` (`enroll --profile - --activate`) via `run0 --pipe` (SUID-free Polkit on Fedora 41+ / `secureblue` / RHEL 10 / Arch) or `pkexec` (EL9 / Ubuntu 24.04 / Debian).
-- After enrollment, `nanomdm-agent.timer` is enabled & started, an initial sync runs immediately, and if the downloaded `.mobileconfig` contained a plaintext SCEP challenge inside `$HOME`, the user is offered to delete it.
+- **Double-click `.mobileconfig`:** Opening an `enroll.mobileconfig` file in GNOME Files / KDE Dolphin — or clicking **Open** after downloading it in Firefox/Chrome (including Flatpak browsers via XDG Desktop Portal) — launches `nanomdm-agent enroll-gui <file>` as the unprivileged desktop user.
+- **One-click browser portal (`nanomdm-enroll://`):** An SSO-protected enrollment portal can link directly to `nanomdm-enroll://enroll?url=https%3A%2F%2F...` (e.g. a short-lived single-use profile URL). `enroll-gui` confirms the HTTPS hostname before sending any request, downloads the `.mobileconfig` directly into memory (never touching `~/Downloads`), and proceeds into the same signed-profile review flow.
+- **Signature verification & Polkit escalation:** `enroll-gui` parses the profile and verifies any PKCS#7/CMS signature against system CA roots (`Signed & Verified` vs `Unsigned / Untrusted` warning), displays the organization and target MDM/SCEP URLs for confirmation, prompts for a SCEP challenge if not embedded, and pipes the profile over `stdin` (`enroll --profile - --activate`) via `run0 --pipe` (SUID-free Polkit on Fedora 41+ / `secureblue` / RHEL 10 / Arch) or `pkexec` (EL9 / Ubuntu 24.04 / Debian).
+- **One-flow LUKS2 escrow:** If the workstation uses LUKS2 disk encryption and an MDM escrow certificate is ready (embedded in the enrollment profile or delivered during initial sync), `enroll-gui` prompts once for the disk unlock passphrase, pipes it over `stdin` (`luks-escrow --unlock-key-file - --sync`) without writing it to disk or `argv`, and escrows the recovery keyslot immediately.
+- **Cleanup & notification:** After enrollment, `nanomdm-agent.timer` is enabled & started, an initial sync runs immediately, and local `.mobileconfig` files in `$HOME` containing a plaintext SCEP challenge are offered for deletion.
 
 For `bootc` / `secureblue` custom images, refresh the MIME & desktop caches during image build:
 
