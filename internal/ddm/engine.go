@@ -16,6 +16,7 @@ import (
 	"github.com/convexio/nanomdm-agent/internal/luks"
 	"github.com/convexio/nanomdm-agent/internal/mdmclient"
 	"github.com/convexio/nanomdm-agent/internal/platform"
+	"github.com/convexio/nanomdm-agent/internal/syncthing"
 )
 
 const stateFilename = "ddm-state.json"
@@ -176,7 +177,20 @@ func (e *Engine) Sync(ctx context.Context, frontLoadedTokensJSON []byte, force b
 	}
 
 	if !force && tok.SyncTokens.DeclarationsToken == st.DeclarationsToken && !st.LastSync.IsZero() {
-		// Declarations unchanged; send a periodic status report if we have never reported or on forced sync.
+		// Declarations unchanged; still run idempotent drift checks for live-service actuators
+		// (e.g. Syncthing local GUI drift or first-boot recovery once the user starts Syncthing).
+		if healed, errCount := e.reconcileLiveDrift(ctx, st, logger); healed || errCount > 0 {
+			res.Changed = healed
+			res.ErrorCount = errCount
+			st.LastSync = time.Now().UTC()
+			if err := saveState(e.StateDir, st); err != nil {
+				return nil, fmt.Errorf("save ddm state: %w", err)
+			}
+			if err := e.SendStatusReport(ctx, st); err != nil {
+				return res, fmt.Errorf("send ddm status report: %w", err)
+			}
+			return res, nil
+		}
 		logger.Debug("ddm tokens unchanged", "declarations_token", tok.SyncTokens.DeclarationsToken)
 		return res, nil
 	}
@@ -494,9 +508,67 @@ func (e *Engine) applyConfiguration(ctx context.Context, decl Declaration, asset
 		rec.Files = files
 		return rec
 
+	case "com.apple.configuration.x-linux.syncthing":
+		var spec syncthing.Spec
+		if err := json.Unmarshal(decl.Payload, &spec); err != nil {
+			return invalidRecord(rec, fmt.Errorf("parse syncthing spec: %w", err))
+		}
+		rec.ServiceType = "syncthing"
+		res, err := syncthing.Reconcile(ctx, spec, nil)
+		if err != nil {
+			// Declaration is syntactically valid; mark temporarily inactive so it retries on next tick
+			// (e.g. if the user's Syncthing service has not started yet).
+			rec.Active = false
+			rec.Valid = "valid"
+			rec.Error = err.Error()
+			return rec
+		}
+		if res.Changed && e.Logger != nil {
+			e.Logger.Info("reconciled syncthing configuration", "id", decl.Identifier, "changes", res.Changes)
+		}
+		return rec
+
 	default:
 		return invalidRecord(rec, fmt.Errorf("unsupported configuration type %q on Linux", decl.Type))
 	}
+}
+
+func (e *Engine) reconcileLiveDrift(ctx context.Context, st *State, logger *slog.Logger) (stateChanged bool, errCount int) {
+	for id, decl := range st.Declarations {
+		if decl.Type != "com.apple.configuration.x-linux.syncthing" {
+			continue
+		}
+		prev, ok := st.Applied[id]
+		if !ok || (prev.Valid == "invalid") {
+			continue
+		}
+		var spec syncthing.Spec
+		if err := json.Unmarshal(decl.Payload, &spec); err != nil {
+			continue
+		}
+		res, err := syncthing.Reconcile(ctx, spec, nil)
+		if err != nil {
+			errCount++
+			if prev.Active || prev.Error != err.Error() {
+				prev.Active = false
+				prev.Error = err.Error()
+				st.Applied[id] = prev
+				stateChanged = true
+			}
+			continue
+		}
+		if res.Changed {
+			logger.Info("healed syncthing configuration drift", "id", id, "changes", res.Changes)
+			stateChanged = true
+		}
+		if !prev.Active || prev.Error != "" {
+			prev.Active = true
+			prev.Error = ""
+			st.Applied[id] = prev
+			stateChanged = true
+		}
+	}
+	return stateChanged, errCount
 }
 
 func (e *Engine) resolveDataAsset(ctx context.Context, asset Declaration) ([]byte, string, error) {
@@ -617,6 +689,27 @@ func (e *Engine) SendStatusReport(ctx context.Context, st *State) error {
 	if snap.Security.BootcImage != "" {
 		linuxTelemetry["bootc-image"] = snap.Security.BootcImage
 	}
+	for _, decl := range st.Declarations {
+		if decl.Type != "com.apple.configuration.x-linux.syncthing" {
+			continue
+		}
+		var spec syncthing.Spec
+		if err := json.Unmarshal(decl.Payload, &spec); err == nil {
+			if stStatus, _ := syncthing.CollectStatus(ctx, spec, nil); stStatus != nil {
+				linuxTelemetry["syncthing-running"] = stStatus.Running
+				if stStatus.DeviceID != "" {
+					linuxTelemetry["syncthing-device-id"] = stStatus.DeviceID
+				}
+				if stStatus.Version != "" {
+					linuxTelemetry["syncthing-version"] = stStatus.Version
+				}
+				linuxTelemetry["syncthing-connected-peers"] = stStatus.ConnectedPeers
+				linuxTelemetry["syncthing-folder-count"] = stStatus.FolderCount
+				linuxTelemetry["syncthing-folder-errors"] = stStatus.FolderErrors
+			}
+			break
+		}
+	}
 
 	deviceItems := map[string]any{
 		"identifier": map[string]any{
@@ -659,6 +752,7 @@ func (e *Engine) SendStatusReport(ctx context.Context, st *State) error {
 								"com.apple.configuration.security.certificate",
 								"com.apple.configuration.services.configuration-files",
 								"com.apple.configuration.x-linux.file",
+								"com.apple.configuration.x-linux.syncthing",
 							},
 							"management": []string{
 								"com.apple.management.organization-info",
