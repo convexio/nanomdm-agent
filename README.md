@@ -41,14 +41,26 @@ podman build -f Containerfile -t nanomdm-agent:local .
 
 ## Immutable / `bootc` / `secureblue` OCI Layering
 
-`Containerfile` produces a minimal `scratch` OCI image (`~8.5 MB`, UID `10001`) carrying `/usr/bin/nanomdm-agent`, the hardened `systemd` service & timer, `tmpfiles.d` (`0700 /var/lib/nanomdm-agent`), and `80-nanomdm-agent.preset`. Layer it into any `bootc`, Fedora Atomic, RHEL Image Mode, or `secureblue` Containerfile in two lines:
+Releases publish a Cosign-signed, multi-arch (`linux/amd64` + `linux/arm64`) minimal `scratch` OCI image to **`ghcr.io/convexio/nanomdm-agent`** (`~8.5 MB`, UID `10001`) carrying `/usr/bin/nanomdm-agent`, the hardened `systemd` service & timer, `tmpfiles.d` (`0700 /var/lib/nanomdm-agent`), and `80-nanomdm-agent.preset`. Layer it into any `bootc`, Fedora Atomic, RHEL Image Mode, or `secureblue` Containerfile in two lines:
 
 ```dockerfile
-COPY --from=nanomdm-agent /usr/ /usr/
+COPY --from=ghcr.io/convexio/nanomdm-agent:0.2.0 /usr/ /usr/
 RUN systemctl enable nanomdm-agent.timer
 ```
 
 Because `nanomdm-agent.service` uses `ConditionPathExists=/var/lib/nanomdm-agent/config.json`, un-enrolled fleet images boot with zero failed `systemd` units and automatically begin syncing as soon as `nanomdm-agent enroll` is run. See [hack/secureblue/Containerfile.layered](hack/secureblue/Containerfile.layered) for a complete example.
+
+### Verifying Release & OCI Signatures (Cosign)
+
+Both the multi-arch OCI image (index + per-arch `amd64`/`arm64` manifests) and release `SHA256SUMS.txt` are signed with the public key committed at [cosign.pub](cosign.pub) and recorded in the public Rekor transparency log:
+
+```bash
+# Verify multi-arch OCI image (or any pinned @sha256: digest)
+cosign verify --key cosign.pub ghcr.io/convexio/nanomdm-agent:0.2.0
+
+# Verify release checksums bundle
+cosign verify-blob --key cosign.pub --bundle SHA256SUMS.txt.cosign.bundle SHA256SUMS.txt
+```
 
 ## VM End-to-End Testing (Fedora, RHEL / EL9–EL10, Ubuntu, Debian, Arch / Omarchy, & secureblue + LUKS2)
 

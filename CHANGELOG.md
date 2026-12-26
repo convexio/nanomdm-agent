@@ -5,7 +5,8 @@ All notable changes to `nanomdm-agent` are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Multi-purpose `scratch` OCI `Containerfile` (UID `10001`, ~8.5 MB) carrying `/usr/bin/nanomdm-agent`, `systemd` service & timer, `tmpfiles.d`, and `80-nanomdm-agent.preset` for single-line `bootc` / `secureblue` / Fedora Atomic / RHEL Image Mode layering (`COPY --from=... /usr/ /usr/`).
+- Multi-purpose `scratch` OCI `Containerfile` (UID `10001`, ~8.5 MB) carrying `/usr/bin/nanomdm-agent`, `systemd` service & timer, `tmpfiles.d`, and `80-nanomdm-agent.preset` for single-line `bootc` / `secureblue` / Fedora Atomic / RHEL Image Mode layering (`COPY --from=ghcr.io/convexio/nanomdm-agent:<ver> /usr/ /usr/`).
+- Deterministic multi-arch (`linux/amd64` + `linux/arm64`) OCI Image Layout builder ([scripts/build-oci-layout.go](scripts/build-oci-layout.go), `mise run oci`) and automated GHCR multi-arch OCI publishing + recursive Cosign signing & verification (`cosign.pub`, `SHA256SUMS.txt.sig`, `SHA256SUMS.txt.cosign.bundle`) in `.forgejo/workflows/release.yaml`.
 - `ConditionPathExists=/var/lib/nanomdm-agent/config.json` in `nanomdm-agent.service` and `packaging/linux/nanomdm-agent.preset` so fleet images ship `nanomdm-agent.timer` enabled with zero failed units prior to enrollment.
 - Live `bootc` OCI layering E2E harness ([hack/secureblue/Containerfile.layered](hack/secureblue/Containerfile.layered), [hack/secureblue/run-oci-layer-e2e.sh](hack/secureblue/run-oci-layer-e2e.sh)) proving rebase, reboot, SELinux labeling, `tmpfiles.d`, and hardened `systemd` execution under SELinux Enforcing.
 

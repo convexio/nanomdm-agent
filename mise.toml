@@ -35,6 +35,25 @@ description = "Build native Linux .deb, .rpm, and .pkg.tar.zst packages via nfpm
 depends = ["build"]
 run = "bash scripts/build-linux-pkg.sh"
 
+[tasks.oci]
+description = "Build deterministic multi-arch (amd64 + arm64) scratch OCI image layout"
+run = """
+set -eu
+sha="$(git rev-parse --short=12 HEAD 2>/dev/null || echo dev)"
+for arch in amd64 arm64; do
+  mkdir -p "dist/bin-${arch}"
+  CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
+    -ldflags="-s -w -X main.version=0.2.0-dev -X main.commit=${sha}" \
+    -o "dist/bin-${arch}/nanomdm-agent" ./cmd/nanomdm-agent
+done
+go run scripts/build-oci-layout.go \
+  --out dist/oci \
+  --version 0.2.0-dev \
+  --commit "${sha}" \
+  --amd64-bin dist/bin-amd64/nanomdm-agent \
+  --arm64-bin dist/bin-arm64/nanomdm-agent
+"""
+
 [tasks.vuln]
 description = "Run govulncheck vulnerability scan"
 run = "go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./..."

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Dry-run build version without leading v (e.g. 0.1.0)"
+        description: "Dry-run build version without leading v (e.g. 0.2.0)"
         required: false
 
 concurrency:
@@ -16,12 +16,17 @@ concurrency:
 
 env:
   CI_KIT_RAW_URL: ${{ github.server_url }}/ops/ci-kit/raw/branch/main
+  OCI_REPO: "ghcr.io/convexio/nanomdm-agent"
   NFPM_VERSION: "2.45.0"
   NFPM_SHA256: "940f0c3ba8e2c9cc5669026a1c0c20453403b9c32ea4c66fd25426bcbe605a84"
+  CRANE_VERSION: "0.22.1"
+  CRANE_SHA256: "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
+  COSIGN_VERSION: "2.6.1"
+  COSIGN_SHA256: "064954c5d8c7e3b28188eee5b1727b31c411550bc5fefd41aa672d3c761d103a"
 
 jobs:
   build-and-publish:
-    name: Build & Publish Linux Binaries and Packages
+    name: Build, Sign & Publish Binaries, Packages, and Multi-Arch OCI
     runs-on: ci-kata
     container:
       image: docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
@@ -31,24 +36,42 @@ jobs:
         with:
           token: ${{ github.token }}
 
-      - name: Build static binaries, tarballs, and .deb/.rpm/.pkg.tar.zst packages
+      - name: Build static binaries, packages, and multi-arch OCI image
         env:
           INPUT_VERSION: ${{ inputs.version }}
           REPO_TOKEN: ${{ github.token }}
           GITHUB_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          COSIGN_KEY_B64: ${{ secrets.COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           version="${INPUT_VERSION:-${tag#v}}"
           if [ "${GITHUB_REF_TYPE:-}" != "tag" ] && [ -z "${INPUT_VERSION:-}" ]; then
-            version="0.1.0-dev"
+            version="0.2.0-dev"
           fi
           commit="$(git rev-parse --short=12 HEAD)"
 
-          mkdir -p /tmp/bin dist/release
-          curl -fsSL -o /tmp/nfpm.tar.gz "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-          echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/nfpm.tar.gz -C /tmp/bin nfpm
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          mkdir -p /tmp/bin dist/release dist/oci
+          curl -fsSL -o "$work/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "${NFPM_SHA256}  $work/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$work/nfpm.tar.gz" -C /tmp/bin nfpm
+
+          curl -fsSL -o "$work/crane.tar.gz" \
+            "https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "${CRANE_SHA256}  $work/crane.tar.gz" | sha256sum -c -
+          tar -xzf "$work/crane.tar.gz" -C /tmp/bin crane
+
+          curl -fsSL -o /tmp/bin/cosign \
+            "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  /tmp/bin/cosign" | sha256sum -c -
+          chmod 0755 /tmp/bin/nfpm /tmp/bin/crane /tmp/bin/cosign
           export PATH="/tmp/bin:$PATH"
 
           for arch in amd64 arm64; do
@@ -63,6 +86,13 @@ jobs:
               bash scripts/build-linux-pkg.sh
           done
 
+          go run scripts/build-oci-layout.go \
+            --out dist/oci \
+            --version "$version" \
+            --commit "$commit" \
+            --amd64-bin dist/bin-amd64/nanomdm-agent \
+            --arm64-bin dist/bin-arm64/nanomdm-agent
+
           (
             cd dist/release
             sha256sum *.tar.gz *.deb *.rpm *.pkg.tar.zst > SHA256SUMS.txt
@@ -71,27 +101,86 @@ jobs:
           cat dist/release/SHA256SUMS.txt
 
           if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
-            echo "Dry-run build complete (not a tag push); skipping release upload."
+            echo "Dry-run build: validating multi-arch OCI layout against ephemeral local registry..."
+            crane registry serve --address 127.0.0.1:18999 >/dev/null 2>&1 &
+            reg_pid=$!
+            trap 'kill "$reg_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+            sleep 1
+            crane push --insecure dist/oci "127.0.0.1:18999/convexio/nanomdm-agent:${version}"
+            for arch in amd64 arm64; do
+              cfg="$(crane config --insecure --platform "linux/${arch}" "127.0.0.1:18999/convexio/nanomdm-agent:${version}")"
+              printf '%s\n' "$cfg" | grep -Fq '"User":"10001:10001"'
+              printf '%s\n' "$cfg" | grep -Fq '"/usr/bin/nanomdm-agent"'
+              printf '%s\n' "$cfg" | grep -Fq "\"architecture\":\"${arch}\""
+            done
+            echo "Dry-run multi-arch OCI validation passed; skipping external publish."
             exit 0
           fi
 
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
+          cosign_key_file=""
+          if [ -n "${COSIGN_KEY_B64:-}" ]; then
+            cosign_key_file="$work/cosign.key"
+            printf '%s' "$COSIGN_KEY_B64" | base64 -d > "$cosign_key_file"
+            chmod 0600 "$cosign_key_file"
+
+            cosign sign-blob --yes --key "$cosign_key_file" \
+              --output-signature dist/release/SHA256SUMS.txt.sig \
+              --bundle dist/release/SHA256SUMS.txt.cosign.bundle \
+              dist/release/SHA256SUMS.txt
+            cosign verify-blob --key cosign.pub \
+              --bundle dist/release/SHA256SUMS.txt.cosign.bundle \
+              dist/release/SHA256SUMS.txt
+            cp cosign.pub dist/release/cosign.pub
+          fi
+
           curl -fsSL "${CI_KIT_RAW_URL}/scripts/forgejo-release-asset.sh" -o "$work/forgejo-release-asset.sh"
           RELEASE_TITLE="nanomdm-agent ${tag}" \
             bash "$work/forgejo-release-asset.sh" upload "$tag" dist/release/*
 
-          if [ -z "${GITHUB_RELEASE_TOKEN:-}" ]; then
-            echo "GH_RELEASE_TOKEN not configured; Forgejo Release published, skipping GitHub Release upload."
-            exit 0
+          if [ -n "${GITHUB_RELEASE_TOKEN:-}" ]; then
+            curl -fsSL "${CI_KIT_RAW_URL}/scripts/github-release-upload.sh" -o "$work/github-release-upload.sh"
+            bash "$work/github-release-upload.sh" \
+              --repo convexio/nanomdm-agent \
+              --tag "$tag" \
+              --title "nanomdm-agent ${tag}" \
+              dist/release/*
+          else
+            echo "GH_RELEASE_TOKEN not configured; skipping GitHub Release upload."
           fi
 
-          curl -fsSL "${CI_KIT_RAW_URL}/scripts/github-release-upload.sh" -o "$work/github-release-upload.sh"
-          bash "$work/github-release-upload.sh" \
-            --repo convexio/nanomdm-agent \
-            --tag "$tag" \
-            --title "nanomdm-agent ${tag}" \
-            dist/release/*
+          if [ -n "${GHCR_USERNAME:-}" ] && [ -n "${GHCR_TOKEN:-}" ]; then
+            auth_dir="$work/docker"
+            mkdir -p "$auth_dir"
+            export DOCKER_CONFIG="$auth_dir"
+            printf '%s' "$GHCR_TOKEN" | crane auth login ghcr.io --username "$GHCR_USERNAME" --password-stdin >/dev/null
+
+            crane push dist/oci "${OCI_REPO}:${version}"
+            digest="$(crane digest "${OCI_REPO}:${version}")"
+            echo "Published multi-arch OCI index: ${OCI_REPO}@${digest}"
+            crane tag "${OCI_REPO}@${digest}" "v${version}"
+
+            minor="$(printf '%s' "$version" | sed -E 's/^([0-9]+\.[0-9]+)\..*$/\1/')"
+            case "$version" in
+              *-*) echo "Prerelease ${version}: skipping floating minor/latest tags." ;;
+              *)
+                crane tag "${OCI_REPO}@${digest}" "${minor}"
+                crane tag "${OCI_REPO}@${digest}" "latest"
+                ;;
+            esac
+
+            if [ -n "$cosign_key_file" ]; then
+              cosign sign --yes --recursive --key "$cosign_key_file" "${OCI_REPO}@${digest}"
+              cosign verify --key cosign.pub "${OCI_REPO}@${digest}" >/dev/null
+              for arch in amd64 arm64; do
+                arch_digest="$(crane digest --platform "linux/${arch}" "${OCI_REPO}@${digest}")"
+                cosign verify --key cosign.pub "${OCI_REPO}@${arch_digest}" >/dev/null
+                echo "Verified Cosign signature on linux/${arch}: ${OCI_REPO}@${arch_digest}"
+              done
+              echo "Verified Cosign signature on multi-arch index: ${OCI_REPO}@${digest}"
+            fi
+          else
+            echo "GHCR_USERNAME/GHCR_TOKEN not configured; skipping GHCR OCI publish."
+          fi
 
       - name: Announce release in Mattermost
         if: github.ref_type == 'tag' && secrets.MATTERMOST_RELEASES_WEBHOOK_URL != ''
