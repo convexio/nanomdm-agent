@@ -10,8 +10,8 @@
 - `internal/mdmclient/` — Apple MDM HTTP transport over NanoMDM `/mdm` (PKCS#7 detached CMS `Mdm-Signature` and mTLS support, check-in messages, command loop, and `/authproxy/` authenticated artifact fetch).
 - `internal/ddm/` — Declarative Device Management sync engine for KMFDDM (`tokens`, `declaration-items`, `declaration/<type>/<id>`, `status`, local convergence state, activation/shard evaluation).
 - `internal/platform/` — Linux inventory & security collectors (OS/platform ID, DMI, LUKS2, SELinux/AppArmor LSM, Secure Boot, `firewalld`/`ufw`/`nftables`, FIPS mode, `crypto-policies`, `bootc`, RPM/DEB/Pacman/Flatpak) and declarative/command actuators (auto-detected distro CA trust anchors with `restorecon`, `services.configuration-files` bundles for `dconf`/`NetworkManager`/`systemd-resolved`/`crypto-policies`, guarded lifecycle commands).
-- `packaging/systemd/` — `systemd` service, timer, and example config.
-- `hack/lima/` & `hack/secureblue/` — Fedora, RHEL-family (EL9/EL10), Ubuntu, Debian, Arch Linux, and `secureblue` VM E2E harnesses.
+- `packaging/systemd/` & `packaging/linux/` — `systemd` service/timer, `tmpfiles.d`, `80-nanomdm-agent.preset`, `nfpm` packaging config, and `Containerfile` (`scratch` OCI image for `bootc` / `secureblue` layering).
+- `hack/lima/` & `hack/secureblue/` — Fedora, RHEL-family (EL9/EL10), Ubuntu, Debian, Arch Linux, and `secureblue` (LUKS2 + `bootc` OCI layering) VM E2E harnesses.
 
 ## Toolchain & Quality Gates
 

@@ -1,0 +1,3 @@
+# systemd-preset(5) for nanomdm-agent timer activation on bootc / OSTree and package installs.
+# The service itself guards execution with ConditionPathExists=/var/lib/nanomdm-agent/config.json.
+enable nanomdm-agent.timer

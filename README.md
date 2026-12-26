@@ -23,6 +23,9 @@ mise run build
 # Build native .deb, .rpm, and .pkg.tar.zst packages (requires nfpm)
 mise run pkg
 
+# Build minimal scratch OCI image (~8.5 MB, UID 10001) for standalone use or bootc/secureblue layering
+podman build -f Containerfile -t nanomdm-agent:local .
+
 # Enroll a host from an Apple .mobileconfig or CLI flags
 ./dist/nanomdm-agent enroll --profile enroll.mobileconfig --topic com.example.linux.poll
 
@@ -36,10 +39,22 @@ mise run pkg
 ./dist/nanomdm-agent luks-escrow --escrow-cert escrow.pem --unlock-key-file /run/luks.pass
 ```
 
+## Immutable / `bootc` / `secureblue` OCI Layering
+
+`Containerfile` produces a minimal `scratch` OCI image (`~8.5 MB`, UID `10001`) carrying `/usr/bin/nanomdm-agent`, the hardened `systemd` service & timer, `tmpfiles.d` (`0700 /var/lib/nanomdm-agent`), and `80-nanomdm-agent.preset`. Layer it into any `bootc`, Fedora Atomic, RHEL Image Mode, or `secureblue` Containerfile in two lines:
+
+```dockerfile
+COPY --from=nanomdm-agent /usr/ /usr/
+RUN systemctl enable nanomdm-agent.timer
+```
+
+Because `nanomdm-agent.service` uses `ConditionPathExists=/var/lib/nanomdm-agent/config.json`, un-enrolled fleet images boot with zero failed `systemd` units and automatically begin syncing as soon as `nanomdm-agent enroll` is run. See [hack/secureblue/Containerfile.layered](hack/secureblue/Containerfile.layered) for a complete example.
+
 ## VM End-to-End Testing (Fedora, RHEL / EL9–EL10, Ubuntu, Debian, Arch / Omarchy, & secureblue + LUKS2)
 
 - **Fedora 45 (Lima):** See [hack/lima/fedora-test.yaml](hack/lima/fedora-test.yaml) and [hack/lima/run-e2e.sh](hack/lima/run-e2e.sh) to boot a Fedora VM, run real `scepserver` + `nanomdm` + `kmfddm`, enroll the VM, sync DDM declarations, and verify status reports in KMFDDM.
 - **RHEL 9/10 & RHEL-family (Lima):** See [hack/lima/rhel-test.yaml](hack/lima/rhel-test.yaml) and [hack/lima/run-rhel-e2e.sh](hack/lima/run-rhel-e2e.sh) to boot a RHEL-family VM (defaults to Rocky Linux 9 `platform:el9`; override `LIMA_TEMPLATE` for `rocky-10`, `almalinux-9`, `centos-stream-10`, or a local RHEL `.qcow2`) and verify SCEP + SHA-256 `Mdm-Signature`, FIPS & `crypto-policies` posture, SELinux `restorecon` CA trust anchors, `com.redhat.networkmanager-conf`, `com.redhat.crypto-policies`, and full LUKS2 CMS recovery key escrow + remote `RotateFileVaultKey` rotation under RHEL OpenSSL 3.
 - **Ubuntu 24.04 LTS, Debian 13, & Arch Linux / Omarchy (Lima):** See [hack/lima/run-distro-e2e.sh](hack/lima/run-distro-e2e.sh) (`./hack/lima/run-distro-e2e.sh ubuntu|debian|arch`) to verify `dpkg`/`pacman` package inventory, AppArmor LSM & `ufw` firewall posture, distro-native CA trust anchor installation & system trust verification (`/usr/local/share/ca-certificates` on Debian/Ubuntu, `/etc/ca-certificates/trust-source/anchors` on Arch/Omarchy), and LUKS2 CMS recovery key escrow + rotation.
 - **secureblue + LUKS2 Escrow (QEMU/KVM):** See [hack/secureblue/run-e2e.sh](hack/secureblue/run-e2e.sh) to boot a real `ghcr.io/secureblue/securecore-main-hardened` VM (immutable `bootc`/OSTree, SELinux enforcing, `run0` without SUID `sudo`), attach a real LUKS2 volume, enroll/rotate recovery keyslots via `luks-escrow` and remote `RotateFileVaultKey`, decrypt via `openssl cms -decrypt`, and prove break-glass unlock + old-slot retirement with `cryptsetup`.
+- **secureblue `bootc` OCI Layering (QEMU/KVM):** See [hack/secureblue/run-oci-layer-e2e.sh](hack/secureblue/run-oci-layer-e2e.sh) to build the scratch `Containerfile`, layer it onto `secureblue`, rebase a live VM via `bootc switch`, reboot into the new immutable deployment, and verify SELinux `bin_t`/`systemd_unit_file_t` labels, `tmpfiles.d` `0700` state directory, `ConditionPathExists`, and hardened `systemctl start nanomdm-agent.service` syncing to KMFDDM under SELinux Enforcing.
 
