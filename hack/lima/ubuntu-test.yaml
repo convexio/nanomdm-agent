@@ -1,0 +1,13 @@
+# Lima VM template for Ubuntu 24.04 LTS E2E testing of nanomdm-agent.
+minimumLimaVersion: 2.0.0
+
+base:
+  - template:_images/ubuntu-24.04
+
+cpus: 2
+memory: 2GiB
+disk: 16GiB
+
+containerd:
+  system: false
+  user: false

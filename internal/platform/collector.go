@@ -38,7 +38,11 @@ type InstalledApp struct {
 type SecurityState struct {
 	LUKSEnabled     bool   `json:"luks_enabled"`
 	SELinuxMode     string `json:"selinux_mode"`
+	AppArmorEnabled bool   `json:"apparmor_enabled"`
+	LSM             string `json:"lsm,omitempty"`
 	SecureBoot      bool   `json:"secure_boot"`
+	FirewallActive  bool   `json:"firewall_active"`
+	FirewallBackend string `json:"firewall_backend,omitempty"`
 	FirewalldActive bool   `json:"firewalld_active"`
 	FIPSMode        bool   `json:"fips_mode"`
 	CryptoPolicy    string `json:"crypto_policy,omitempty"`
@@ -51,6 +55,7 @@ type Snapshot struct {
 	OSID                string        `json:"os_id,omitempty"`
 	OSIDLike            string        `json:"os_id_like,omitempty"`
 	PlatformID          string        `json:"platform_id,omitempty"`
+	DesktopVariant      string        `json:"desktop_variant,omitempty"`
 	OSFamily            string        `json:"os_family"`
 	OSMarketingName     string        `json:"os_marketing_name"`
 	OSVersion           string        `json:"os_version"`
@@ -62,6 +67,7 @@ type Snapshot struct {
 	Vendor              string        `json:"vendor"`
 	TotalCapacityGB     float64       `json:"total_capacity_gb"`
 	AvailableCapacityGB float64       `json:"available_capacity_gb"`
+	PackageCount        int           `json:"package_count"`
 	RPMCount            int           `json:"rpm_count"`
 	Security            SecurityState `json:"security"`
 }
@@ -113,6 +119,9 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 	}
 	osVersion := osRel["VERSION_ID"]
 	if osVersion == "" {
+		osVersion = osRel["BUILD_ID"]
+	}
+	if osVersion == "" {
 		osVersion = "0"
 	}
 	variant := osRel["VARIANT_ID"]
@@ -123,12 +132,27 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 
 	totalGB, availGB := diskCapacityGB(c.Root)
 	apps := c.InstalledApplications(ctx)
+	rpmCount := 0
+	for _, app := range apps {
+		if strings.HasPrefix(app.Identifier, "rpm:") {
+			rpmCount++
+		}
+	}
+	desktopVariant := c.detectDesktopVariant(apps)
+	if variant == "" && desktopVariant != "" {
+		productName = osFamily + "-" + desktopVariant
+	}
+
+	selinuxMode := c.detectSELinux(ctx)
+	appArmor := c.detectAppArmor()
+	fwActive, fwBackend, fwFirewalld := c.detectFirewall(ctx)
 
 	return Snapshot{
 		Hostname:            hostname,
 		OSID:                osID,
 		OSIDLike:            osIDLike,
 		PlatformID:          platformID,
+		DesktopVariant:      desktopVariant,
 		OSFamily:            osFamily,
 		OSMarketingName:     osMarketing,
 		OSVersion:           osVersion,
@@ -140,12 +164,17 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 		Vendor:              vendor,
 		TotalCapacityGB:     totalGB,
 		AvailableCapacityGB: availGB,
-		RPMCount:            len(apps),
+		PackageCount:        len(apps),
+		RPMCount:            rpmCount,
 		Security: SecurityState{
 			LUKSEnabled:     c.detectLUKS(ctx),
-			SELinuxMode:     c.detectSELinux(ctx),
+			SELinuxMode:     selinuxMode,
+			AppArmorEnabled: appArmor,
+			LSM:             computeLSM(selinuxMode, appArmor),
 			SecureBoot:      c.detectSecureBoot(),
-			FirewalldActive: c.detectFirewalld(ctx),
+			FirewallActive:  fwActive,
+			FirewallBackend: fwBackend,
+			FirewalldActive: fwFirewalld,
 			FIPSMode:        c.detectFIPSMode(),
 			CryptoPolicy:    c.detectCryptoPolicy(ctx),
 			BootcImage:      c.detectBootcImage(ctx),
@@ -153,7 +182,7 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 	}
 }
 
-// InstalledApplications queries installed RPM packages (and Flatpak apps if present).
+// InstalledApplications queries installed OS packages (RPM, DEB, Pacman) and Flatpak apps if present.
 func (c *Collector) InstalledApplications(ctx context.Context) []InstalledApp {
 	var apps []InstalledApp
 	if out, err := c.Runner.Run(ctx, "rpm", "-qa", "--qf", "%{NAME}\t%{EVR}\n"); err == nil {
@@ -168,6 +197,36 @@ func (c *Collector) InstalledApplications(ctx context.Context) []InstalledApp {
 				Name:         parts[0],
 				Version:      parts[1],
 				ShortVersion: parts[1],
+			})
+		}
+	}
+	if out, err := c.Runner.Run(ctx, "dpkg-query", "-W", "-f=${Package}\t${Version}\n"); err == nil {
+		sc := bufio.NewScanner(bytes.NewReader(out))
+		for sc.Scan() {
+			parts := strings.SplitN(sc.Text(), "\t", 2)
+			if len(parts) != 2 || parts[0] == "" {
+				continue
+			}
+			apps = append(apps, InstalledApp{
+				Identifier:   "deb:" + parts[0],
+				Name:         parts[0],
+				Version:      parts[1],
+				ShortVersion: parts[1],
+			})
+		}
+	}
+	if out, err := c.Runner.Run(ctx, "pacman", "-Q"); err == nil {
+		sc := bufio.NewScanner(bytes.NewReader(out))
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 2 || fields[0] == "" {
+				continue
+			}
+			apps = append(apps, InstalledApp{
+				Identifier:   "pacman:" + fields[0],
+				Name:         fields[0],
+				Version:      fields[1],
+				ShortVersion: fields[1],
 			})
 		}
 	}
@@ -236,9 +295,53 @@ func (c *Collector) detectSecureBoot() bool {
 	return err == nil && len(b) >= 5 && b[4] == 1
 }
 
-func (c *Collector) detectFirewalld(ctx context.Context) bool {
-	out, err := c.Runner.Run(ctx, "systemctl", "is-active", "firewalld")
-	return err == nil && strings.TrimSpace(string(out)) == "active"
+func (c *Collector) detectAppArmor() bool {
+	val := readTrimmed(filepath.Join(c.Root, "sys/module/apparmor/parameters/enabled"))
+	return val == "Y" || val == "1"
+}
+
+func computeLSM(selinuxMode string, apparmor bool) string {
+	switch selinuxMode {
+	case "enforcing", "permissive":
+		return "selinux:" + selinuxMode
+	}
+	if apparmor {
+		return "apparmor:enabled"
+	}
+	return "none"
+}
+
+func (c *Collector) detectFirewall(ctx context.Context) (active bool, backend string, firewalldActive bool) {
+	if out, err := c.Runner.Run(ctx, "systemctl", "is-active", "firewalld"); err == nil && strings.TrimSpace(string(out)) == "active" {
+		return true, "firewalld", true
+	}
+	if out, err := c.Runner.Run(ctx, "ufw", "status"); err == nil {
+		if strings.Contains(strings.ToLower(string(out)), "status: active") {
+			return true, "ufw", false
+		}
+	} else if out, err := c.Runner.Run(ctx, "systemctl", "is-active", "ufw"); err == nil && strings.TrimSpace(string(out)) == "active" {
+		if strings.Contains(readTrimmed(filepath.Join(c.Root, "etc/ufw/ufw.conf")), "ENABLED=yes") {
+			return true, "ufw", false
+		}
+	}
+	if out, err := c.Runner.Run(ctx, "systemctl", "is-active", "nftables"); err == nil && strings.TrimSpace(string(out)) == "active" {
+		return true, "nftables", false
+	}
+	return false, "", false
+}
+
+func (c *Collector) detectDesktopVariant(apps []InstalledApp) string {
+	for _, p := range []string{"etc/omarchy", "usr/share/omarchy"} {
+		if _, err := os.Stat(filepath.Join(c.Root, p)); err == nil {
+			return "omarchy"
+		}
+	}
+	for _, app := range apps {
+		if app.Name == "omarchy" || strings.HasPrefix(app.Name, "omarchy-") {
+			return "omarchy"
+		}
+	}
+	return ""
 }
 
 func (c *Collector) detectFIPSMode() bool {
@@ -270,6 +373,12 @@ func normalizeOSFamily(id string) string {
 		return "CentOS"
 	case "ol":
 		return "OracleLinux"
+	case "debian":
+		return "Debian"
+	case "ubuntu":
+		return "Ubuntu"
+	case "arch":
+		return "Arch"
 	default:
 		return strings.ToUpper(id[:1]) + id[1:]
 	}

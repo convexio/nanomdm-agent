@@ -38,7 +38,36 @@ func NewActuator(managedRoot string, runner Runner) *Actuator {
 	}
 }
 
-// ApplyCertificate installs a PEM or DER X.509 CA certificate into the Fedora trust anchors directory.
+// CATrustAnchorsDir returns the distro-appropriate CA trust anchors directory under ManagedRoot.
+func (a *Actuator) CATrustAnchorsDir() string {
+	dir, _ := a.caTrustStore()
+	return dir
+}
+
+func (a *Actuator) caTrustStore() (string, []string) {
+	// 1. Fedora / RHEL (p11-kit)
+	fedoraDir := filepath.Join(a.ManagedRoot, "etc/pki/ca-trust/source/anchors")
+	if info, err := os.Stat(fedoraDir); err == nil && info.IsDir() {
+		return fedoraDir, []string{"update-ca-trust", "extract"}
+	}
+	// 2. Arch Linux / Omarchy (p11-kit)
+	archDir := filepath.Join(a.ManagedRoot, "etc/ca-certificates/trust-source/anchors")
+	if info, err := os.Stat(archDir); err == nil && info.IsDir() {
+		return archDir, []string{"update-ca-trust"}
+	}
+	// 3. Debian / Ubuntu (ca-certificates)
+	debianDir := filepath.Join(a.ManagedRoot, "usr/local/share/ca-certificates")
+	if info, err := os.Stat(debianDir); err == nil && info.IsDir() {
+		return debianDir, []string{"update-ca-certificates"}
+	}
+	if _, err := os.Stat(filepath.Join(a.ManagedRoot, "etc/debian_version")); err == nil {
+		return debianDir, []string{"update-ca-certificates"}
+	}
+	// Fallback (used in empty temp roots during unit tests)
+	return fedoraDir, []string{"update-ca-trust", "extract"}
+}
+
+// ApplyCertificate installs a PEM or DER X.509 CA certificate into the host's system trust anchors directory.
 // Returns the list of written file paths.
 func (a *Actuator) ApplyCertificate(ctx context.Context, declarationID string, certData []byte) ([]string, error) {
 	var pemBytes []byte
@@ -55,7 +84,7 @@ func (a *Actuator) ApplyCertificate(ctx context.Context, declarationID string, c
 		pemBytes = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
 	}
 
-	anchorsDir := filepath.Join(a.ManagedRoot, "etc/pki/ca-trust/source/anchors")
+	anchorsDir, refreshCmd := a.caTrustStore()
 	if err := os.MkdirAll(anchorsDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create anchors dir: %w", err)
 	}
@@ -65,7 +94,9 @@ func (a *Actuator) ApplyCertificate(ctx context.Context, declarationID string, c
 	}
 	if a.ManagedRoot == "/" {
 		a.restoreSELinuxLabels(ctx, []string{dst})
-		_, _ = a.Runner.Run(ctx, "update-ca-trust", "extract")
+		if len(refreshCmd) > 0 {
+			_, _ = a.Runner.Run(ctx, refreshCmd[0], refreshCmd[1:]...)
+		}
 	}
 	return []string{dst}, nil
 }
@@ -136,7 +167,9 @@ func (a *Actuator) RemoveFiles(ctx context.Context, serviceType string, paths []
 	}
 	if a.ManagedRoot == "/" {
 		if serviceType == "certificate" {
-			_, _ = a.Runner.Run(ctx, "update-ca-trust", "extract")
+			if _, refreshCmd := a.caTrustStore(); len(refreshCmd) > 0 {
+				_, _ = a.Runner.Run(ctx, refreshCmd[0], refreshCmd[1:]...)
+			}
 		} else if _, _, reloadCmd := a.serviceTarget(serviceType); len(reloadCmd) > 0 {
 			_, _ = a.Runner.Run(ctx, reloadCmd[0], reloadCmd[1:]...)
 		}
@@ -239,7 +272,11 @@ func safeJoin(baseDir, rel string) (string, error) {
 		return "", err
 	}
 	dst := filepath.Join(absBase, cleaned)
-	if dst != absBase && !strings.HasPrefix(dst, absBase+string(filepath.Separator)) {
+	prefix := absBase
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if dst != absBase && !strings.HasPrefix(dst, prefix) {
 		return "", fmt.Errorf("path %q escapes base dir %q", rel, absBase)
 	}
 	return dst, nil

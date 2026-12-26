@@ -81,13 +81,18 @@ func (h *CommandHandler) Handle(ctx context.Context, cmd *mdmclient.CommandEnvel
 		sec := map[string]any{
 			"FDE_Enabled":                      snap.Security.LUKSEnabled,
 			"FDE_HasPersonalRecoveryKey":       false,
-			"SystemIntegrityProtectionEnabled": snap.Security.SELinuxMode == "enforcing" && snap.Security.SecureBoot,
+			"SystemIntegrityProtectionEnabled": (snap.Security.SELinuxMode == "enforcing" || snap.Security.AppArmorEnabled) && snap.Security.SecureBoot,
 			"FirewallSettings": map[string]any{
-				"FirewallEnabled": snap.Security.FirewalldActive,
+				"FirewallEnabled": snap.Security.FirewallActive,
 			},
-			"LinuxSELinuxMode": snap.Security.SELinuxMode,
-			"LinuxSecureBoot":  snap.Security.SecureBoot,
-			"LinuxFIPSMode":    snap.Security.FIPSMode,
+			"LinuxSELinuxMode":     snap.Security.SELinuxMode,
+			"LinuxAppArmorEnabled": snap.Security.AppArmorEnabled,
+			"LinuxLSM":             snap.Security.LSM,
+			"LinuxSecureBoot":      snap.Security.SecureBoot,
+			"LinuxFIPSMode":        snap.Security.FIPSMode,
+		}
+		if snap.Security.FirewallBackend != "" {
+			sec["LinuxFirewallBackend"] = snap.Security.FirewallBackend
 		}
 		if snap.Security.CryptoPolicy != "" {
 			sec["LinuxCryptoPolicy"] = snap.Security.CryptoPolicy
@@ -291,7 +296,7 @@ func (h *CommandHandler) collectCertificates() []map[string]any {
 		})
 	}
 	if h.Actuator != nil {
-		anchorsDir := filepath.Join(h.Actuator.ManagedRoot, "etc/pki/ca-trust/source/anchors")
+		anchorsDir := h.Actuator.CATrustAnchorsDir()
 		entries, _ := os.ReadDir(anchorsDir)
 		for _, e := range entries {
 			if e.IsDir() {

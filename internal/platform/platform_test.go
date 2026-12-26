@@ -98,6 +98,19 @@ func TestActuatorTarGzAndTraversalRejection(t *testing.T) {
 	}
 }
 
+func TestSafeJoinRootSlash(t *testing.T) {
+	got, err := safeJoin("/", "etc/nanomdm-agent/managed-policy.conf")
+	if err != nil {
+		t.Fatalf("safeJoin(/, rel): %v", err)
+	}
+	if got != "/etc/nanomdm-agent/managed-policy.conf" {
+		t.Errorf("got %q, want /etc/nanomdm-agent/managed-policy.conf", got)
+	}
+	if _, err := safeJoin("/", "../../etc/shadow"); err == nil {
+		t.Fatal("expected traversal from / to be rejected")
+	}
+}
+
 func TestCollectorReadsRHELSnapshot(t *testing.T) {
 	root := t.TempDir()
 	mustWrite(t, filepath.Join(root, "etc/os-release"), `NAME="Red Hat Enterprise Linux"
@@ -152,6 +165,9 @@ func TestNormalizeOSFamilyRHELClones(t *testing.T) {
 		"centos":    "CentOS",
 		"fedora":    "Fedora",
 		"ol":        "OracleLinux",
+		"debian":    "Debian",
+		"ubuntu":    "Ubuntu",
+		"arch":      "Arch",
 		"":          "Linux",
 	}
 	for id, want := range cases {
@@ -186,6 +202,99 @@ func TestActuatorRHELServiceTargets(t *testing.T) {
 	if len(cpFiles) != 1 || !strings.HasSuffix(cpFiles[0], "etc/crypto-policies/policies/modules/CONVEXIO-NO-SHA1.pmod") {
 		t.Fatalf("unexpected crypto-policies files: %v", cpFiles)
 	}
+}
+
+func TestCollectorReadsUbuntuDebianAndArchOmarchySnapshots(t *testing.T) {
+	t.Run("Ubuntu 24.04 with AppArmor, UFW, dpkg", func(t *testing.T) {
+		root := t.TempDir()
+		mustWrite(t, filepath.Join(root, "etc/os-release"), `PRETTY_NAME="Ubuntu 24.04.2 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+ID=ubuntu
+ID_LIKE=debian
+`)
+		mustWrite(t, filepath.Join(root, "sys/module/apparmor/parameters/enabled"), "Y\n")
+		runner := fakeRunner{
+			outputs: map[string][]byte{
+				"uname -r": []byte("6.8.0-51-generic\n"),
+				"dpkg-query -W -f=${Package}\t${Version}\n": []byte("bash\t5.2.21-2ubuntu4\ncryptsetup\t2:2.7.0-1ubuntu4\n"),
+				"ufw status": []byte("Status: active\n"),
+			},
+		}
+		snap := NewCollector(root, runner).Collect(context.Background())
+		if snap.OSFamily != "Ubuntu" || snap.OSID != "ubuntu" {
+			t.Errorf("OSFamily=%q OSID=%q", snap.OSFamily, snap.OSID)
+		}
+		if snap.PackageCount != 2 || snap.RPMCount != 0 {
+			t.Errorf("PackageCount=%d RPMCount=%d, want 2 / 0", snap.PackageCount, snap.RPMCount)
+		}
+		if !snap.Security.AppArmorEnabled || snap.Security.LSM != "apparmor:enabled" {
+			t.Errorf("unexpected LSM state: %+v", snap.Security)
+		}
+		if !snap.Security.FirewallActive || snap.Security.FirewallBackend != "ufw" {
+			t.Errorf("unexpected firewall state: %+v", snap.Security)
+		}
+	})
+
+	t.Run("Arch Linux / Omarchy with pacman, UFW, LUKS2", func(t *testing.T) {
+		root := t.TempDir()
+		mustWrite(t, filepath.Join(root, "etc/os-release"), `NAME="Arch Linux"
+PRETTY_NAME="Arch Linux"
+ID=arch
+BUILD_ID=rolling
+`)
+		mustWrite(t, filepath.Join(root, "usr/share/omarchy/version"), "1.0.0\n")
+		runner := fakeRunner{
+			outputs: map[string][]byte{
+				"uname -r":          []byte("6.13.5-arch1-1\n"),
+				"lsblk -rn -o TYPE": []byte("disk\npart\ncrypt\n"),
+				"pacman -Q":         []byte("linux 6.13.5.arch1-1\nhyprland 0.47.2-1\nomarchy-theme 1.0-1\n"),
+				"ufw status":        []byte("Status: active\n"),
+			},
+		}
+		snap := NewCollector(root, runner).Collect(context.Background())
+		if snap.OSFamily != "Arch" || snap.OSVersion != "rolling" || snap.DesktopVariant != "omarchy" || snap.ProductName != "Arch-omarchy" {
+			t.Errorf("OSFamily=%q OSVersion=%q DesktopVariant=%q ProductName=%q", snap.OSFamily, snap.OSVersion, snap.DesktopVariant, snap.ProductName)
+		}
+		if snap.PackageCount != 3 || snap.RPMCount != 0 {
+			t.Errorf("PackageCount=%d RPMCount=%d, want 3 / 0", snap.PackageCount, snap.RPMCount)
+		}
+		if !snap.Security.LUKSEnabled || !snap.Security.FirewallActive || snap.Security.FirewallBackend != "ufw" {
+			t.Errorf("unexpected Omarchy security state: %+v", snap.Security)
+		}
+	})
+}
+
+func TestActuatorCATrustStoreDetection(t *testing.T) {
+	t.Run("Debian/Ubuntu", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "usr/local/share/ca-certificates"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		act := NewActuator(root, fakeRunner{})
+		dir, cmd := act.caTrustStore()
+		if !strings.HasSuffix(dir, "usr/local/share/ca-certificates") {
+			t.Errorf("dir=%q", dir)
+		}
+		if len(cmd) != 1 || cmd[0] != "update-ca-certificates" {
+			t.Errorf("cmd=%v", cmd)
+		}
+	})
+
+	t.Run("Arch/Omarchy", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "etc/ca-certificates/trust-source/anchors"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		act := NewActuator(root, fakeRunner{})
+		dir, cmd := act.caTrustStore()
+		if !strings.HasSuffix(dir, "etc/ca-certificates/trust-source/anchors") {
+			t.Errorf("dir=%q", dir)
+		}
+		if len(cmd) != 1 || cmd[0] != "update-ca-trust" {
+			t.Errorf("cmd=%v", cmd)
+		}
+	})
 }
 
 func buildTarGz(t *testing.T, files map[string]string) []byte {

@@ -1,8 +1,8 @@
 # nanomdm-agent
 
-Linux (Fedora Workstation / Atomic / `secureblue` and RHEL 9/10 & RHEL-family derivatives) MDM and Declarative Device Management (DDM) client agent for **NanoMDM** and **KMFDDM**.
+Linux (Fedora Workstation / Atomic / `secureblue`, RHEL 9/10 & derivatives, Debian, Ubuntu, and Arch Linux / Omarchy) MDM and Declarative Device Management (DDM) client agent for **NanoMDM** and **KMFDDM**.
 
-Designed for Mac-first organizations that already operate NanoMDM + SCEP + KMFDDM and want to enroll, inventory, and manage a small fleet of Fedora or RHEL hosts **without expanding their public API or PKI attack surface**.
+Designed for Mac-first organizations that already operate NanoMDM + SCEP + KMFDDM and want to enroll, inventory, and manage a small fleet of Linux hosts **without expanding their public API or PKI attack surface**.
 
 ## Protocol Surface Reused
 
@@ -33,9 +33,10 @@ mise run build
 ./dist/nanomdm-agent luks-escrow --escrow-cert escrow.pem --unlock-key-file /run/luks.pass
 ```
 
-## VM End-to-End Testing (Fedora, RHEL / EL9–EL10, & secureblue + LUKS2)
+## VM End-to-End Testing (Fedora, RHEL / EL9–EL10, Ubuntu, Debian, Arch / Omarchy, & secureblue + LUKS2)
 
 - **Fedora 45 (Lima):** See [hack/lima/fedora-test.yaml](hack/lima/fedora-test.yaml) and [hack/lima/run-e2e.sh](hack/lima/run-e2e.sh) to boot a Fedora VM, run real `scepserver` + `nanomdm` + `kmfddm`, enroll the VM, sync DDM declarations, and verify status reports in KMFDDM.
 - **RHEL 9/10 & RHEL-family (Lima):** See [hack/lima/rhel-test.yaml](hack/lima/rhel-test.yaml) and [hack/lima/run-rhel-e2e.sh](hack/lima/run-rhel-e2e.sh) to boot a RHEL-family VM (defaults to Rocky Linux 9 `platform:el9`; override `LIMA_TEMPLATE` for `rocky-10`, `almalinux-9`, `centos-stream-10`, or a local RHEL `.qcow2`) and verify SCEP + SHA-256 `Mdm-Signature`, FIPS & `crypto-policies` posture, SELinux `restorecon` CA trust anchors, `com.redhat.networkmanager-conf`, `com.redhat.crypto-policies`, and full LUKS2 CMS recovery key escrow + remote `RotateFileVaultKey` rotation under RHEL OpenSSL 3.
+- **Ubuntu 24.04 LTS, Debian 13, & Arch Linux / Omarchy (Lima):** See [hack/lima/run-distro-e2e.sh](hack/lima/run-distro-e2e.sh) (`./hack/lima/run-distro-e2e.sh ubuntu|debian|arch`) to verify `dpkg`/`pacman` package inventory, AppArmor LSM & `ufw` firewall posture, distro-native CA trust anchor installation & system trust verification (`/usr/local/share/ca-certificates` on Debian/Ubuntu, `/etc/ca-certificates/trust-source/anchors` on Arch/Omarchy), and LUKS2 CMS recovery key escrow + rotation.
 - **secureblue + LUKS2 Escrow (QEMU/KVM):** See [hack/secureblue/run-e2e.sh](hack/secureblue/run-e2e.sh) to boot a real `ghcr.io/secureblue/securecore-main-hardened` VM (immutable `bootc`/OSTree, SELinux enforcing, `run0` without SUID `sudo`), attach a real LUKS2 volume, enroll/rotate recovery keyslots via `luks-escrow` and remote `RotateFileVaultKey`, decrypt via `openssl cms -decrypt`, and prove break-glass unlock + old-slot retirement with `cryptsetup`.
 

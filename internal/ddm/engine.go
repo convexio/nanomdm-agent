@@ -577,18 +577,28 @@ func (e *Engine) SendStatusReport(ctx context.Context, st *State) error {
 		"luks-enabled":     snap.Security.LUKSEnabled,
 		"luks-escrowed":    false,
 		"selinux-mode":     snap.Security.SELinuxMode,
+		"apparmor-enabled": snap.Security.AppArmorEnabled,
+		"lsm":              snap.Security.LSM,
 		"secure-boot":      snap.Security.SecureBoot,
+		"firewall-active":  snap.Security.FirewallActive,
 		"firewalld-active": snap.Security.FirewalldActive,
 		"fips-mode":        snap.Security.FIPSMode,
 		"kernel":           snap.Kernel,
+		"package-count":    snap.PackageCount,
 		"rpm-count":        snap.RPMCount,
 		"agent-version":    e.AgentVersion,
+	}
+	if snap.Security.FirewallBackend != "" {
+		linuxTelemetry["firewall-backend"] = snap.Security.FirewallBackend
 	}
 	if snap.OSID != "" {
 		linuxTelemetry["os-id"] = snap.OSID
 	}
 	if snap.PlatformID != "" {
 		linuxTelemetry["platform-id"] = snap.PlatformID
+	}
+	if snap.DesktopVariant != "" {
+		linuxTelemetry["desktop-variant"] = snap.DesktopVariant
 	}
 	if snap.Security.CryptoPolicy != "" {
 		linuxTelemetry["crypto-policy"] = snap.Security.CryptoPolicy
