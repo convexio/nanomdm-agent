@@ -229,3 +229,105 @@ func TestEnrollAndRotateKeyslotsNeverPersistsPlaintext(t *testing.T) {
 		t.Fatalf("slot 2 key does not match decrypted rotated CMS key")
 	}
 }
+
+type fakeMultiLUKSRunner struct {
+	devices map[string]*fakeLUKSRunner
+	mappers map[string]string // mapper -> device
+}
+
+func (r *fakeMultiLUKSRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == "lsblk" {
+		var lines []string
+		for mapper, dev := range r.mappers {
+			lines = append(lines, fmt.Sprintf("%s %s part crypto_LUKS", filepath.Base(dev), dev))
+			lines = append(lines, fmt.Sprintf("%s /dev/mapper/%s crypt btrfs", mapper, mapper))
+		}
+		return []byte(strings.Join(lines, "\n") + "\n"), nil
+	}
+	if name == "cryptsetup" && len(args) >= 2 && args[0] == "status" {
+		dev, ok := r.mappers[args[1]]
+		if !ok {
+			return nil, fmt.Errorf("unknown mapper %s", args[1])
+		}
+		return []byte(fmt.Sprintf("/dev/mapper/%s is active.\n  type:    LUKS2\n  device:  %s\n", args[1], dev)), nil
+	}
+	if name == "cryptsetup" {
+		// Device is args[2] for luksDump, args[4] for luksAddKey/luksKillSlot, args[5] for open
+		var dev string
+		switch args[0] {
+		case "luksDump":
+			dev = args[2]
+		case "luksAddKey", "luksKillSlot":
+			dev = args[4]
+		case "open":
+			dev = args[5]
+		}
+		sub, ok := r.devices[dev]
+		if !ok {
+			return nil, fmt.Errorf("unknown device %q in args %v", dev, args)
+		}
+		return sub.Run(ctx, name, args...)
+	}
+	return nil, fmt.Errorf("unexpected command %s %v", name, args)
+}
+
+func TestMultiDeviceLUKSEnrollAndRotate(t *testing.T) {
+	ctx := context.Background()
+	cert, key := generateTestEscrowCert(t)
+	stateDir := t.TempDir()
+
+	dev0 := &fakeLUKSRunner{slots: map[int]string{0: "shared-pass"}, nextSlot: 1}
+	dev1 := &fakeLUKSRunner{slots: map[int]string{0: "shared-pass"}, nextSlot: 1}
+	runner := &fakeMultiLUKSRunner{
+		devices: map[string]*fakeLUKSRunner{
+			"/dev/nvme0n1p1": dev0,
+			"/dev/nvme1n1p3": dev1,
+		},
+		mappers: map[string]string{
+			"luks-a": "/dev/nvme0n1p1",
+			"luks-b": "/dev/nvme1n1p3",
+		},
+	}
+
+	// 1. Auto-detect enrolls the SAME recovery key onto BOTH LUKS2 volumes!
+	cms1, meta1, err := EnrollOrRotate(ctx, EnrollOptions{
+		StateDir:   stateDir,
+		EscrowCert: cert,
+		UnlockKey:  []byte("shared-pass"),
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("EnrollOrRotate #1: %v", err)
+	}
+	if len(meta1.Devices) != 2 {
+		t.Fatalf("expected 2 escrowed devices, got %+v", meta1.Devices)
+	}
+	rk1, err := DecryptRecoveryKeyCMS(cms1, cert, key)
+	if err != nil {
+		t.Fatalf("Decrypt #1: %v", err)
+	}
+	if dev0.slots[1] != rk1 || dev1.slots[1] != rk1 {
+		t.Fatalf("expected same recovery key in slot 1 of both drives")
+	}
+
+	// 2. Rotation updates BOTH volumes to slot 2 and kills slot 1 on BOTH!
+	cms2, meta2, err := EnrollOrRotate(ctx, EnrollOptions{
+		StateDir:   stateDir,
+		EscrowCert: cert,
+		UnlockKey:  []byte("shared-pass"),
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("EnrollOrRotate #2: %v", err)
+	}
+	if meta2.RotationCount != 2 || len(meta2.Devices) != 2 {
+		t.Fatalf("unexpected meta2: %+v", meta2)
+	}
+	rk2, _ := DecryptRecoveryKeyCMS(cms2, cert, key)
+	if dev0.slots[2] != rk2 || dev1.slots[2] != rk2 {
+		t.Fatalf("expected rotated key in slot 2 of both drives")
+	}
+	if len(dev0.killedSlots) != 1 || dev0.killedSlots[0] != 1 || len(dev1.killedSlots) != 1 || dev1.killedSlots[0] != 1 {
+		t.Fatalf("expected slot 1 retired on both drives: dev0=%v dev1=%v", dev0.killedSlots, dev1.killedSlots)
+	}
+}
