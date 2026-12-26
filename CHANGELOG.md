@@ -4,6 +4,8 @@ All notable changes to `nanomdm-agent` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 - Initial Linux MDM & Declarative Device Management (DDM) client for NanoMDM + KMFDDM (`enroll`, `sync`, `daemon`, `status`, `renew`, `luks-escrow`, `unenroll`, `version`).
 - Automatic SCEP `RenewalReq` certificate renewal (`renew` command + 30-day expiry window check in `sync`) with NanoMDM `certauth` re-association.
