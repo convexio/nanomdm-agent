@@ -1,0 +1,97 @@
+name: Check
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - mq/main
+  workflow_dispatch:
+
+concurrency:
+  group: nanomdm-agent-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/mq/main' }}
+
+env:
+  CI_CACHE_URL: http://ci-cache.forgejo-ci.svc.cluster.local:8080/nanomdm-agent
+
+jobs:
+  plan:
+    name: Plan Scope & Tree Reuse
+    runs-on: ci-kata
+    outputs:
+      tree_sha: ${{ steps.verified_tree.outputs.tree_sha }}
+      skip_check: ${{ steps.verified_tree.outputs.skip_check }}
+      go_changed: ${{ steps.scope.outputs.go_changed }}
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+          fetch_depth: "50"
+
+      - name: Plan verified-tree reuse
+        id: verified_tree
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-plan@v1
+        with:
+          token: ${{ github.token }}
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+
+      - name: Compute PR path scope
+        id: scope
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          ci-kit scope --token "$REPO_TOKEN" \
+            --exclude 'go_changed=^(docs/|README\.md|AGENTS\.md|CLAUDE\.md|\.forgejo/CODEOWNERS)'
+
+  secrets:
+    name: Secrets
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true'
+    uses: ops/ci-kit/.forgejo/workflows/secrets.yaml@v1
+
+  go-check:
+    name: Go Lint, Test & Build
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true' && needs.plan.outputs.go_changed == 'true'
+    runs-on: ci-kata
+    container:
+      image: docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Run gofmt, go vet, race tests, and cross-compile
+        run: |
+          set -eu
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+          go test -race -count=1 ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /tmp/nanomdm-agent-linux-amd64 ./cmd/nanomdm-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o /tmp/nanomdm-agent-linux-arm64 ./cmd/nanomdm-agent
+          /tmp/nanomdm-agent-linux-amd64 version
+
+  check:
+    name: Check
+    needs: [plan, secrets, go-check]
+    if: always() && needs.plan.result == 'success' && (needs.secrets.result == 'success' || needs.secrets.result == 'skipped') && (needs.go-check.result == 'success' || needs.go-check.result == 'skipped')
+    runs-on: ci-kata
+    steps:
+      - name: Record verified tree hint
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-record@v1
+        with:
+          tree_sha: ${{ needs.plan.outputs.tree_sha }}
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          label: All nanomdm-agent checks passed
+          skip_check: ${{ needs.plan.outputs.skip_check }}

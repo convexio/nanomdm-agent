@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic NanoMDM + KMFDDM Sync for Fedora Workstation
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+# Forgejo CODEOWNERS uses Go regular expressions (not GitHub globs).
+# Matched paths automatically request an official review from @enno, which
+# blocks merge on main via branch protection (block_on_official_review_requests).
+
+# Dependency manifests, toolchains, and supply-chain / secret-scanning policy
+(^|/)go\.(mod|sum)$                     @enno
+(^|/)mise\.(toml|lock)$                 @enno
+^\.gitleaks\.toml$                      @enno
+^hk\.pkl$                               @enno
+^\.sops\.yaml$                          @enno
+
+# CI/CD pipelines, governance, packaging, and agent core
+^\.forgejo/.*                           @enno
+^packaging/.*                           @enno
+^cmd/.*                                 @enno
+^internal/.*                            @enno
