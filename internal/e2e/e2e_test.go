@@ -23,6 +23,7 @@ import (
 
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/ddm"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/identity"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/luks"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/platform"
 
@@ -43,6 +44,7 @@ import (
 	"github.com/micromdm/nanomdm/service/dmhook"
 	nanosvc "github.com/micromdm/nanomdm/service/nanomdm"
 	nanoinmem "github.com/micromdm/nanomdm/storage/inmem"
+	"github.com/micromdm/plist"
 	scepdepot "github.com/micromdm/scep/v2/depot"
 	scepfile "github.com/micromdm/scep/v2/depot/file"
 	scepserver "github.com/micromdm/scep/v2/server"
@@ -268,13 +270,44 @@ PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 	cmdHandler := &platform.CommandHandler{
 		UDID:         udid,
 		SerialNumber: serial,
+		StateDir:     stateDir,
+		LUKSDevice:   "/dev/loop99",
 		IdentityCert: reloadedID.Cert,
 		Collector:    collector,
 		Actuator:     actuator,
+		LUKSRunner: &mockLUKSRunner{
+			slots:    map[int]string{0: "boot-passphrase"},
+			nextSlot: 1,
+		},
 	}
+
+	// 6b. Test Apple-compatible RotateFileVaultKey -> LUKS2 CMS escrow -> SecurityInfo PRK extraction!
+	escrowCert, escrowKey := createEscrowCert(t)
+	rotatePlist, err := plist.Marshal(map[string]any{
+		"CommandUUID": "cmd-rotate-fv-4",
+		"Command": map[string]any{
+			"RequestType":                "RotateFileVaultKey",
+			"KeyType":                    "personal",
+			"ReplyEncryptionCertificate": escrowCert.Raw,
+			"FileVaultUnlock":            map[string]any{"Password": "boot-passphrase"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal RotateFileVaultKey: %v", err)
+	}
+	rotCmd, err := nanomdm.DecodeCommand(rotatePlist)
+	if err != nil {
+		t.Fatalf("DecodeCommand rotate: %v", err)
+	}
+	if _, err := nanoStore.EnqueueCommand(ctx, []string{udid}, rotCmd); err != nil {
+		t.Fatalf("EnqueueCommand rotate: %v", err)
+	}
+	enqueueRawCommand(t, ctx, nanoStore, udid, "cmd-secinfo-escrow-5", "SecurityInfo")
+
 	report := map[string]any{"UDID": udid, "Status": "Idle"}
 	var handled []string
-	for i := 0; i < 10; i++ {
+	var lastRotateCMS, lastSecInfoCMS []byte
+	for i := 0; i < 12; i++ {
 		cmd, err := client.ReportAndFetch(ctx, report)
 		if err != nil {
 			t.Fatalf("ReportAndFetch iteration %d: %v", i, err)
@@ -284,9 +317,33 @@ PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 		}
 		handled = append(handled, cmd.RequestType())
 		report = cmdHandler.Handle(ctx, cmd)
+		if rr, ok := report["RotateResult"].(map[string]any); ok {
+			if b, ok := rr["EncryptedNewRecoveryKey"].([]byte); ok {
+				lastRotateCMS = b
+			}
+		}
+		if si, ok := report["SecurityInfo"].(map[string]any); ok {
+			if b, ok := si["FDE_PersonalRecoveryKeyCMS"].([]byte); ok {
+				lastSecInfoCMS = b
+			}
+		}
 	}
-	if len(handled) != 3 {
-		t.Fatalf("handled %d commands (%v), want 3", len(handled), handled)
+	if len(handled) != 5 {
+		t.Fatalf("handled %d commands (%v), want 5", len(handled), handled)
+	}
+	if len(lastRotateCMS) == 0 || len(lastSecInfoCMS) == 0 {
+		t.Fatalf("expected CMS recovery key in both RotateResult (%d bytes) and SecurityInfo (%d bytes)", len(lastRotateCMS), len(lastSecInfoCMS))
+	}
+	rkFromRotate, err := luks.DecryptRecoveryKeyCMS(lastRotateCMS, escrowCert, escrowKey)
+	if err != nil {
+		t.Fatalf("decrypt RotateResult CMS: %v", err)
+	}
+	rkFromSecInfo, err := luks.DecryptRecoveryKeyCMS(lastSecInfoCMS, escrowCert, escrowKey)
+	if err != nil {
+		t.Fatalf("decrypt SecurityInfo CMS: %v", err)
+	}
+	if rkFromRotate == "" || rkFromRotate != rkFromSecInfo {
+		t.Fatalf("CMS recovery key mismatch: rotate=%q secinfo=%q", rkFromRotate, rkFromSecInfo)
 	}
 
 	// 7. Seed real KMFDDM declarations (activation + /authproxy/ data asset + services.configuration-files + x-linux.file).
@@ -375,6 +432,9 @@ PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 	}
 	if valMap[".StatusItems.device.x-linux.luks-enabled"] != "true" {
 		t.Errorf("expected luks-enabled=true in KMFDDM status_values, got %+v", valMap)
+	}
+	if valMap[".StatusItems.device.x-linux.luks-escrowed"] != "true" {
+		t.Errorf("expected luks-escrowed=true in KMFDDM status_values, got %+v", valMap)
 	}
 	if valMap[".StatusItems.device.x-linux.selinux-mode"] != "enforcing" {
 		t.Errorf("expected selinux-mode=enforcing in KMFDDM status_values, got %+v", valMap)
@@ -513,4 +573,85 @@ func writeFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
+}
+
+func createEscrowCert(t *testing.T) (*x509.Certificate, *rsa.PrivateKey) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey escrow: %v", err)
+	}
+	tmpl := scepdepot.NewCACert(
+		scepdepot.WithYears(1),
+		scepdepot.WithCommonName("Convexio Test Escrow"),
+		scepdepot.WithOrganization("Convexio GmbH"),
+	)
+	der, err := tmpl.SelfSign(rand.Reader, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("SelfSign escrow: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate escrow: %v", err)
+	}
+	return cert, key
+}
+
+type mockLUKSRunner struct {
+	slots    map[int]string
+	nextSlot int
+}
+
+func (m *mockLUKSRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	if name != "cryptsetup" {
+		return nil, fmt.Errorf("unexpected cmd %s", name)
+	}
+	switch args[0] {
+	case "luksDump":
+		ks := make(map[string]map[string]any, len(m.slots))
+		for id := range m.slots {
+			ks[fmt.Sprintf("%d", id)] = map[string]any{"type": "luks2"}
+		}
+		return json.Marshal(map[string]any{"keyslots": ks})
+	case "luksAddKey":
+		unlock, err := os.ReadFile(args[3])
+		if err != nil {
+			return nil, err
+		}
+		ok := false
+		for _, v := range m.slots {
+			if v == string(unlock) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return nil, fmt.Errorf("bad passphrase")
+		}
+		newKey, err := os.ReadFile(args[5])
+		if err != nil {
+			return nil, err
+		}
+		slot := m.nextSlot
+		m.nextSlot++
+		m.slots[slot] = string(newKey)
+		return nil, nil
+	case "open":
+		k, err := os.ReadFile(args[4])
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range m.slots {
+			if v == string(k) {
+				return nil, nil
+			}
+		}
+		return nil, fmt.Errorf("test passphrase failed")
+	case "luksKillSlot":
+		var slot int
+		_, _ = fmt.Sscanf(args[5], "%d", &slot)
+		delete(m.slots, slot)
+		return nil, nil
+	}
+	return nil, fmt.Errorf("unhandled cryptsetup %v", args)
 }

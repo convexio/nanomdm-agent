@@ -3,21 +3,35 @@ package platform
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
 
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/config"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/luks"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
 )
+
+const profilesFilename = "profiles.json"
+
+type installedProfile struct {
+	PayloadIdentifier string `json:"payload_identifier"`
+	HasEscrowCert     bool   `json:"has_escrow_cert,omitempty"`
+}
 
 // CommandHandler dispatches imperative Apple MDM commands to Linux host collectors/actuators.
 type CommandHandler struct {
 	UDID             string
 	SerialNumber     string
+	StateDir         string
+	LUKSDevice       string
+	LUKSMapper       string
 	IdentityCert     *x509.Certificate
 	Collector        *Collector
 	Actuator         *Actuator
+	LUKSRunner       luks.Runner
 	AllowDestructive bool
 	OnDDMSync        func(ctx context.Context, tokensJSON []byte) error
 }
@@ -64,14 +78,98 @@ func (h *CommandHandler) Handle(ctx context.Context, cmd *mdmclient.CommandEnvel
 
 	case "SecurityInfo":
 		snap := h.Collector.Collect(ctx)
-		base["SecurityInfo"] = map[string]any{
+		sec := map[string]any{
 			"FDE_Enabled":                      snap.Security.LUKSEnabled,
+			"FDE_HasPersonalRecoveryKey":       false,
 			"SystemIntegrityProtectionEnabled": snap.Security.SELinuxMode == "enforcing" && snap.Security.SecureBoot,
 			"FirewallSettings": map[string]any{
 				"FirewallEnabled": snap.Security.FirewalldActive,
 			},
 			"LinuxSELinuxMode": snap.Security.SELinuxMode,
 			"LinuxSecureBoot":  snap.Security.SecureBoot,
+		}
+		if h.StateDir != "" {
+			if cmsDER, meta, err := luks.LoadEscrow(h.StateDir); err == nil && len(cmsDER) > 0 {
+				sec["FDE_Enabled"] = true
+				sec["FDE_HasPersonalRecoveryKey"] = true
+				// Matches Apple's FileVault CMS PRK field read by enno/ops/mdm filevault.py.
+				sec["FDE_PersonalRecoveryKeyCMS"] = cmsDER
+				if meta != nil {
+					sec["LinuxLUKSDevice"] = meta.Device
+					sec["LinuxLUKSKeyslot"] = meta.Keyslot
+				}
+			}
+		}
+		base["SecurityInfo"] = sec
+		return base
+
+	case "InstallProfile":
+		payloadData, _ := cmd.Command["Payload"].([]byte)
+		if len(payloadData) == 0 {
+			return errorReport(h.UDID, cmd.CommandUUID, 400, "InstallProfile missing Payload data")
+		}
+		ident, certDER, err := config.ParseEscrowProfile(payloadData)
+		if err != nil {
+			return errorReport(h.UDID, cmd.CommandUUID, 400, fmt.Sprintf("parse InstallProfile: %v", err))
+		}
+		hasEscrow := false
+		if len(certDER) > 0 && h.StateDir != "" {
+			cert, err := luks.ParseCertificate(certDER)
+			if err != nil {
+				return errorReport(h.UDID, cmd.CommandUUID, 400, fmt.Sprintf("parse FDERecoveryKeyEscrow cert: %v", err))
+			}
+			if err := luks.SaveEscrowCert(h.StateDir, cert); err != nil {
+				return errorReport(h.UDID, cmd.CommandUUID, 500, fmt.Sprintf("save escrow cert: %v", err))
+			}
+			hasEscrow = true
+		}
+		if ident != "" && h.StateDir != "" {
+			_ = h.recordInstalledProfile(installedProfile{
+				PayloadIdentifier: ident,
+				HasEscrowCert:     hasEscrow,
+			})
+		}
+		return base
+
+	case "RotateFileVaultKey":
+		if h.StateDir == "" {
+			return errorReport(h.UDID, cmd.CommandUUID, 500, "RotateFileVaultKey requires agent state directory")
+		}
+		var escrowCert *x509.Certificate
+		if certDER, ok := cmd.Command["ReplyEncryptionCertificate"].([]byte); ok && len(certDER) > 0 {
+			cert, err := luks.ParseCertificate(certDER)
+			if err != nil {
+				return errorReport(h.UDID, cmd.CommandUUID, 400, fmt.Sprintf("parse ReplyEncryptionCertificate: %v", err))
+			}
+			escrowCert = cert
+			_ = luks.SaveEscrowCert(h.StateDir, cert)
+		} else {
+			cert, err := luks.LoadEscrowCert(h.StateDir)
+			if err != nil {
+				return errorReport(h.UDID, cmd.CommandUUID, 400, "RotateFileVaultKey missing ReplyEncryptionCertificate and no saved escrow cert")
+			}
+			escrowCert = cert
+		}
+		var unlockKey []byte
+		if fvUnlock, ok := cmd.Command["FileVaultUnlock"].(map[string]any); ok {
+			if pw, ok := fvUnlock["Password"].(string); ok && pw != "" {
+				unlockKey = []byte(pw)
+			}
+		}
+		cmsDER, _, err := luks.EnrollOrRotate(ctx, luks.EnrollOptions{
+			StateDir:   h.StateDir,
+			Device:     h.LUKSDevice,
+			MapperName: h.LUKSMapper,
+			EscrowCert: escrowCert,
+			UnlockKey:  unlockKey,
+			Runner:     h.LUKSRunner,
+		})
+		if err != nil {
+			return errorReport(h.UDID, cmd.CommandUUID, 500, fmt.Sprintf("rotate LUKS2 recovery key: %v", err))
+		}
+		// Matches Apple's RotateFileVaultKey response extracted by enno/ops/mdm filevault.py.
+		base["RotateResult"] = map[string]any{
+			"EncryptedNewRecoveryKey": cmsDER,
 		}
 		return base
 
@@ -84,7 +182,7 @@ func (h *CommandHandler) Handle(ctx context.Context, cmd *mdmclient.CommandEnvel
 		return base
 
 	case "ProfileList":
-		base["ProfileList"] = []any{}
+		base["ProfileList"] = h.listInstalledProfiles()
 		return base
 
 	case "DeclarativeManagement":
@@ -132,6 +230,51 @@ func (h *CommandHandler) Handle(ctx context.Context, cmd *mdmclient.CommandEnvel
 	default:
 		return errorReport(h.UDID, cmd.CommandUUID, 400, fmt.Sprintf("unsupported RequestType %q on Linux agent", cmd.RequestType()))
 	}
+}
+
+func (h *CommandHandler) recordInstalledProfile(p installedProfile) error {
+	path := filepath.Join(h.StateDir, profilesFilename)
+	var list []installedProfile
+	if raw, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(raw, &list)
+	}
+	updated := false
+	for i := range list {
+		if list[i].PayloadIdentifier == p.PayloadIdentifier {
+			list[i] = p
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		list = append(list, p)
+	}
+	b, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o600)
+}
+
+func (h *CommandHandler) listInstalledProfiles() []map[string]any {
+	if h.StateDir == "" {
+		return []map[string]any{}
+	}
+	raw, err := os.ReadFile(filepath.Join(h.StateDir, profilesFilename))
+	if err != nil {
+		return []map[string]any{}
+	}
+	var list []installedProfile
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, p := range list {
+		out = append(out, map[string]any{
+			"PayloadIdentifier": p.PayloadIdentifier,
+		})
+	}
+	return out
 }
 
 func (h *CommandHandler) collectCertificates() []map[string]any {
