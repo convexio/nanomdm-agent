@@ -1,0 +1,3 @@
+# systemd-tmpfiles(5) configuration for nanomdm-agent state directory.
+# Ensures /var/lib/nanomdm-agent exists with 0700 permissions on rpm-ostree / bootc hosts.
+d /var/lib/nanomdm-agent 0700 root root -

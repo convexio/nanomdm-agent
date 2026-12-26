@@ -2,7 +2,7 @@
 go = "1.27"
 
 [tasks.lint]
-description = "Run gofmt check and go vet"
+description = "Run gofmt check, go vet, and public-hygiene check"
 run = """
 set -eu
 unformatted="$(gofmt -l .)"
@@ -12,6 +12,7 @@ if [ -n "$unformatted" ]; then
   exit 1
 fi
 go vet ./...
+bash scripts/check-public-hygiene.sh --root .
 """
 
 [tasks.test]
@@ -28,6 +29,11 @@ CGO_ENABLED=0 go build -trimpath \
   -ldflags="-s -w -X main.version=0.1.0-dev -X main.commit=${sha}" \
   -o dist/nanomdm-agent ./cmd/nanomdm-agent
 """
+
+[tasks.pkg]
+description = "Build native Linux .deb, .rpm, and .pkg.tar.zst packages via nfpm"
+depends = ["build"]
+run = "bash scripts/build-linux-pkg.sh"
 
 [tasks.check]
 description = "Full local CI parity check"

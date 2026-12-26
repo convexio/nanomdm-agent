@@ -20,6 +20,9 @@ mise run check
 # Build static Linux binary
 mise run build
 
+# Build native .deb, .rpm, and .pkg.tar.zst packages (requires nfpm)
+mise run pkg
+
 # Enroll a host from an Apple .mobileconfig or CLI flags
 ./dist/nanomdm-agent enroll --profile enroll.mobileconfig --topic com.example.linux.poll
 

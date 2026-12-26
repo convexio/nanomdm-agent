@@ -9,9 +9,9 @@ set -euo pipefail
 #   - Break-glass `openssl cms -decrypt` + `cryptsetup open --test-passphrase` unlock proof
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SCEP_REPO="${SCEP_REPO:-/var/home/gordon/repos/github.com/micromdm/scep}"
-NANOMDM_REPO="${NANOMDM_REPO:-/var/home/gordon/repos/github.com/micromdm/nanomdm}"
-KMFDDM_REPO="${KMFDDM_REPO:-/var/home/gordon/repos/github.com/jessepeterson/kmfddm}"
+SCEP_REPO="${SCEP_REPO:-$HOME/repos/github.com/micromdm/scep}"
+NANOMDM_REPO="${NANOMDM_REPO:-$HOME/repos/github.com/micromdm/nanomdm}"
+KMFDDM_REPO="${KMFDDM_REPO:-$HOME/repos/github.com/jessepeterson/kmfddm}"
 SECUREBLUE_IMAGE="${SECUREBLUE_IMAGE:-ghcr.io/secureblue/securecore-main-hardened:latest}"
 CACHE_DIR="${CACHE_DIR:-$HOME/.cache/nanomdm-agent-secureblue}"
 SSH_PORT="${SSH_PORT:-22229}"
@@ -284,7 +284,7 @@ EOF
 
 /usr/local/bin/nanomdm-agent sync --state-dir "$RUNDIR/agent-state"
 
-# Locate the stored command result plist in NanoMDM filekv storage and decrypt via openssl cms (same as enno/ops/mdm filevault.py).
+# Locate the stored command result plist in NanoMDM filekv storage and decrypt via openssl cms.
 RK1="$(python3 - "$RUNDIR/nano-db" "$RUNDIR/escrow.pem" "$RUNDIR/escrow.key" <<'PY'
 import pathlib, plistlib, subprocess, sys
 nano_db, cert_p, key_p = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]

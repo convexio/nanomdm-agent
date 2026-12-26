@@ -12,7 +12,7 @@ import (
 	"net/http"
 	"strings"
 
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/identity"
+	"github.com/convexio/nanomdm-agent/internal/identity"
 	"github.com/micromdm/plist"
 	"github.com/smallstep/pkcs7"
 )

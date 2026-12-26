@@ -14,9 +14,6 @@ concurrency:
   group: nanomdm-agent-check-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/mq/main' }}
 
-env:
-  CI_CACHE_URL: http://ci-cache.forgejo-ci.svc.cluster.local:8080/nanomdm-agent
-
 jobs:
   plan:
     name: Plan Scope & Tree Reuse
@@ -27,17 +24,20 @@ jobs:
       go_changed: ${{ steps.scope.outputs.go_changed }}
     steps:
       - name: Checkout repository
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
+        uses: ${{ github.server_url }}/ops/ci-kit/actions/git-checkout@v1
         with:
           token: ${{ github.token }}
           fetch_depth: "50"
 
+      - name: Check public hygiene on all tracked files
+        run: bash scripts/check-public-hygiene.sh --root . --license "Apache License"
+
       - name: Plan verified-tree reuse
         id: verified_tree
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-plan@v1
+        uses: ${{ github.server_url }}/ops/ci-kit/actions/verified-tree-plan@v1
         with:
           token: ${{ github.token }}
-          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          ci_cache_url: ${{ vars.CI_CACHE_URL || '' }}
 
       - name: Compute PR path scope
         id: scope
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -eu
           ci-kit scope --token "$REPO_TOKEN" \
-            --exclude 'go_changed=^(docs/|README\.md|AGENTS\.md|CLAUDE\.md|\.forgejo/CODEOWNERS)'
+            --exclude 'go_changed=^(docs/|README\.md|AGENTS\.md|CLAUDE\.md|CHANGELOG\.md|LICENSE|\.forgejo/CODEOWNERS)'
 
   secrets:
     name: Secrets
@@ -63,7 +63,7 @@ jobs:
       image: docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
     steps:
       - name: Checkout repository
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
+        uses: ${{ github.server_url }}/ops/ci-kit/actions/git-checkout@v1
         with:
           token: ${{ github.token }}
 
@@ -89,9 +89,9 @@ jobs:
     runs-on: ci-kata
     steps:
       - name: Record verified tree hint
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-record@v1
+        uses: ${{ github.server_url }}/ops/ci-kit/actions/verified-tree-record@v1
         with:
           tree_sha: ${{ needs.plan.outputs.tree_sha }}
-          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          ci_cache_url: ${{ vars.CI_CACHE_URL || '' }}
           label: All nanomdm-agent checks passed
           skip_check: ${{ needs.plan.outputs.skip_check }}

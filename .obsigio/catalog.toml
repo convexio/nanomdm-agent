@@ -1,0 +1,92 @@
+# Obsigio Autonomous Conductor Product & Quality Catalog
+
+[product]
+slug = "nanomdm-agent"
+display_name = "nanomdm-agent"
+tier = 3
+default_branch = "main"
+skills = [
+  "convexio-product-standard",
+  "repo-standards",
+  "convexio-go",
+  "convexio-cli",
+  "convexio-verification",
+  "convexio-legacy-cleanup",
+  "convexio-release",
+  "forgejo-ci",
+]
+
+[release]
+strategy = "git_tag"
+artifact_kind = "cli_binary"
+release_tag_prefix = "v"
+min_warrant = "fix_or_feat"
+notes_mode = "changelog_md"
+version_files = []
+cadence_soft_days = 30
+cadence_hard_days = 60
+channels = ["forgejo_release", "github_release"]
+verify_command = "mise run check && bash scripts/check-public-hygiene.sh --root ."
+
+[[modules]]
+slug = "mdm-core"
+code_paths = [
+  "cmd/nanomdm-agent/**",
+  "internal/config/**",
+  "internal/identity/**",
+  "internal/mdmclient/**",
+  "internal/ddm/**",
+  "internal/e2e/**",
+]
+disciplines = ["issue-delivery", "security-hardening", "quality-perf"]
+verify_commands = ["mise run check"]
+
+[[modules]]
+slug = "platform-and-luks"
+code_paths = [
+  "internal/platform/**",
+  "internal/luks/**",
+]
+disciplines = ["issue-delivery", "security-hardening", "architecture-review"]
+verify_commands = ["mise run check"]
+
+[[modules]]
+slug = "packaging-and-docs"
+code_paths = [
+  "packaging/**",
+  "scripts/**",
+  "hack/**",
+  "README.md",
+  "CHANGELOG.md",
+  "mise.toml",
+]
+disciplines = ["gold-standard-audit", "legacy-cleanup-audit"]
+verify_commands = [
+  "bash scripts/check-public-hygiene.sh --root .",
+  "mise run check",
+]
+notes = "Public Apache-2.0 repository mirrored to GitHub. Keep all code, scripts, workflows, and documentation strictly generic and free of private hostnames, personal paths, or customer references."
+
+[[cadences]]
+slug = "gold-standard-drift-audit"
+module = "packaging-and-docs"
+discipline = "gold-standard-audit"
+soft_days = 30
+hard_days = 60
+watermark = "quality_signal"
+harness = "codex"
+agent_identity = "obsigio-arch"
+sandbox_profile = "obsigio-coding-kata"
+prompt_hint = "Run mise run check, bash scripts/check-public-hygiene.sh --root ., and Go/CLI hygiene checks against convexio-go and convexio-cli; emit artifacts/gold-standard-scorecard.json and file at most 3 deduped `needs-triage` (never `agent:ready` — Tier-3 OSS policy) findings without editing repository code."
+
+[[cadences]]
+slug = "legacy-cleanup-audit"
+title = "Monthly legacy, compatibility shim & dead-code audit (Tier-3 OSS)"
+discipline = "legacy-cleanup-audit"
+watermark = "quality_signal"
+soft_days = 30
+hard_days = 60
+harness = "codex"
+agent_identity = "obsigio-arch"
+sandbox_profile = "obsigio-coding-kata"
+prompt_hint = "Follow `convexio-legacy-cleanup` to run a read-only audit for dead code, obsolete shims, and unused helpers; emit `artifacts/legacy-cleanup-scorecard.json` and file at most 3 deduped Forgejo issues labeled `agent:finding` + `needs-triage` (never `agent:ready` — Tier-3 OSS policy) without editing repository code."

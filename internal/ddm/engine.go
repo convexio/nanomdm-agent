@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/luks"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/platform"
+	"github.com/convexio/nanomdm-agent/internal/luks"
+	"github.com/convexio/nanomdm-agent/internal/mdmclient"
+	"github.com/convexio/nanomdm-agent/internal/platform"
 )
 
 const stateFilename = "ddm-state.json"
