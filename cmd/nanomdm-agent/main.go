@@ -60,6 +60,8 @@ func run(args []string) int {
 		err = cmdDaemon(ctx, logger, args[1:])
 	case "status":
 		err = cmdStatus(ctx, args[1:])
+	case "renew":
+		err = cmdRenew(ctx, logger, args[1:])
 	case "luks-escrow":
 		err = cmdLUKSEscrow(ctx, logger, args[1:])
 	case "unenroll":
@@ -87,13 +89,14 @@ Usage:
   nanomdm-agent <command> [flags]
 
 Commands:
-  enroll     Enroll host via SCEP and send Authenticate + TokenUpdate to NanoMDM
-  sync       Drain queued MDM commands and reconcile KMFDDM declarations once
-  daemon     Run periodic sync loop until SIGINT/SIGTERM
+  enroll       Enroll host via SCEP and send Authenticate + TokenUpdate to NanoMDM
+  sync         Drain queued MDM commands and reconcile KMFDDM declarations once
+  daemon       Run periodic sync loop until SIGINT/SIGTERM
   status       Print enrollment, certificate, DDM convergence, and posture status
+  renew        Renew SCEP identity certificate and re-associate with NanoMDM
   luks-escrow  Enroll or rotate a LUKS2 recovery keyslot and CMS-encrypt it for MDM escrow
   unenroll     Send CheckOut check-in to NanoMDM
-  version    Print version and commit`)
+  version      Print version and commit`)
 }
 
 func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
@@ -103,7 +106,8 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 	serverURL := fs.String("server-url", "", "NanoMDM /mdm URL")
 	checkInURL := fs.String("checkin-url", "", "NanoMDM /checkin URL (defaults to server-url)")
 	scepURL := fs.String("scep-url", "", "SCEP server URL")
-	scepChallenge := fs.String("scep-challenge", "", "SCEP enrollment challenge")
+	scepChallenge := fs.String("scep-challenge", "", "SCEP enrollment challenge (prefer --scep-challenge-file)")
+	scepChallengeFile := fs.String("scep-challenge-file", os.Getenv("NANOMDM_SCEP_CHALLENGE_FILE"), "file path (or '-' for stdin) containing SCEP challenge")
 	scepKeyBits := fs.Int("scep-key-bits", 2048, "RSA key size for SCEP enrollment")
 	topic := fs.String("topic", config.DefaultLinuxTopic, "synthetic Linux MDM topic (avoid Apple APNs topic)")
 	caFile := fs.String("ca-file", "", "optional custom CA PEM file for HTTPS")
@@ -130,6 +134,13 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 		PollInterval: *pollInterval,
 	}
 	challenge := *scepChallenge
+	if challenge == "" && *scepChallengeFile != "" {
+		secret, err := readSecretInput(*scepChallengeFile)
+		if err != nil {
+			return fmt.Errorf("read scep challenge file: %w", err)
+		}
+		challenge = secret
+	}
 	keyBits := *scepKeyBits
 
 	if *profilePath != "" {
@@ -303,6 +314,18 @@ func runSyncOnce(ctx context.Context, logger *slog.Logger, stateDir string, forc
 	id, err := identity.Load(cfg.StateDir)
 	if err != nil {
 		return err
+	}
+	if cfg.SCEPURL != "" && id.NeedsRenewal(time.Now().UTC(), defaultRenewalWindow) {
+		logger.Info("identity certificate approaching expiry; attempting SCEP renewal",
+			"not_after", id.Cert.NotAfter.Format(time.RFC3339),
+			"window", defaultRenewalWindow.String(),
+		)
+		renewed, renErr := renewIdentity(ctx, logger, cfg, id, 2048, "")
+		if renErr != nil {
+			logger.Warn("automatic SCEP renewal failed; continuing with existing certificate", "err", renErr)
+		} else {
+			id = renewed
+		}
 	}
 	var mtlsID *identity.Identity
 	if cfg.UseMTLS {
@@ -534,6 +557,22 @@ func cmdLUKSEscrow(ctx context.Context, logger *slog.Logger, args []string) erro
 		EscrowCert: escrowCert,
 		UnlockKey:  unlockKey,
 	})
+	if err != nil && len(unlockKey) == 0 && strings.Contains(err.Error(), "keyring-sealed") {
+		if ttyKey, ttyErr := readPassphraseTTY("Enter existing LUKS2 passphrase: "); ttyErr == nil && len(ttyKey) > 0 {
+			defer func() {
+				for i := range ttyKey {
+					ttyKey[i] = 0
+				}
+			}()
+			_, meta, err = luks.EnrollOrRotate(ctx, luks.EnrollOptions{
+				StateDir:   *stateDir,
+				Device:     *device,
+				MapperName: *mapper,
+				EscrowCert: escrowCert,
+				UnlockKey:  ttyKey,
+			})
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -569,6 +608,124 @@ func cmdLUKSEscrow(ctx context.Context, logger *slog.Logger, args []string) erro
 		}
 	}
 	return nil
+}
+
+const defaultRenewalWindow = 30 * 24 * time.Hour
+
+func cmdRenew(ctx context.Context, logger *slog.Logger, args []string) error {
+	fs := flag.NewFlagSet("renew", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
+	window := fs.Duration("window", defaultRenewalWindow, "renew if certificate expires within this duration")
+	force := fs.Bool("force", false, "force renewal even if certificate is not near expiry")
+	keyBits := fs.Int("scep-key-bits", 2048, "RSA key size for renewed identity")
+	scepChallengeFile := fs.String("scep-challenge-file", os.Getenv("NANOMDM_SCEP_CHALLENGE_FILE"), "optional file path (or '-' for stdin) containing SCEP challenge")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var challenge string
+	if *scepChallengeFile != "" {
+		secret, err := readSecretInput(*scepChallengeFile)
+		if err != nil {
+			return fmt.Errorf("read scep challenge file: %w", err)
+		}
+		challenge = secret
+	}
+	cfg, err := config.Load(*stateDir)
+	if err != nil {
+		return err
+	}
+	if cfg.SCEPURL == "" {
+		return errors.New("config missing scep_url; cannot renew identity via SCEP")
+	}
+	id, err := identity.Load(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	if !*force && !id.NeedsRenewal(time.Now().UTC(), *window) {
+		logger.Info("identity certificate does not require renewal",
+			"not_after", id.Cert.NotAfter.Format(time.RFC3339),
+			"window", window.String(),
+		)
+		return nil
+	}
+	renewed, err := renewIdentity(ctx, logger, cfg, id, *keyBits, challenge)
+	if err != nil {
+		return err
+	}
+	logger.Info("identity certificate renewed",
+		"udid", cfg.UDID,
+		"cert_sha256", renewed.SHA256Hex(),
+		"not_after", renewed.Cert.NotAfter.Format(time.RFC3339),
+	)
+	return nil
+}
+
+func renewIdentity(ctx context.Context, logger *slog.Logger, cfg *config.Config, current *identity.Identity, keyBits int, challenge string) (*identity.Identity, error) {
+	scepHTTP, err := identity.NewHTTPClient(cfg.CAFile, nil)
+	if err != nil {
+		return nil, err
+	}
+	renewed, err := identity.EnrollSCEP(ctx, identity.SCEPOptions{
+		ServerURL:    cfg.SCEPURL,
+		Challenge:    challenge,
+		CommonName:   cfg.UDID,
+		KeyBits:      keyBits,
+		HTTPClient:   scepHTTP,
+		ExistingCert: current.Cert,
+		ExistingKey:  current.Key,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("SCEP RenewalReq: %w", err)
+	}
+
+	var mtlsID *identity.Identity
+	if cfg.UseMTLS {
+		mtlsID = renewed
+	}
+	mdmHTTP, err := identity.NewHTTPClient(cfg.CAFile, mtlsID)
+	if err != nil {
+		return nil, err
+	}
+	client := mdmclient.New(cfg.ServerURL, cfg.EffectiveCheckInURL(), cfg.SignMessage, renewed, mdmHTTP)
+	snap := platform.NewCollector("/", nil).Collect(ctx)
+
+	// Re-authenticate with NanoMDM so certauth associates the UDID with the renewed certificate hash.
+	if err := client.Authenticate(ctx, &mdmclient.AuthenticateRequest{
+		UDID:         cfg.UDID,
+		Topic:        cfg.Topic,
+		SerialNumber: cfg.SerialNumber,
+		OSVersion:    snap.OSVersion,
+		BuildVersion: snap.BuildVersion,
+		ProductName:  snap.ProductName,
+		ModelName:    snap.ModelName,
+	}); err != nil {
+		return nil, fmt.Errorf("Authenticate with renewed cert: %w", err)
+	}
+
+	pushToken, err := hex.DecodeString(cfg.PushTokenHex)
+	if err != nil || len(pushToken) == 0 {
+		pushToken = make([]byte, 32)
+		_, _ = rand.Read(pushToken)
+		cfg.PushTokenHex = hex.EncodeToString(pushToken)
+	}
+	if err := client.TokenUpdate(ctx, &mdmclient.TokenUpdateRequest{
+		UDID:      cfg.UDID,
+		Topic:     cfg.Topic,
+		PushMagic: cfg.PushMagic,
+		Token:     pushToken,
+	}); err != nil {
+		return nil, fmt.Errorf("TokenUpdate with renewed cert: %w", err)
+	}
+
+	// Only persist after NanoMDM accepted the renewed identity.
+	if err := identity.Save(cfg.StateDir, renewed); err != nil {
+		return nil, err
+	}
+	logger.Info("SCEP renewal and NanoMDM certauth re-association complete",
+		"old_cert_sha256", current.SHA256Hex(),
+		"new_cert_sha256", renewed.SHA256Hex(),
+	)
+	return renewed, nil
 }
 
 func cmdUnenroll(ctx context.Context, logger *slog.Logger, args []string) error {
