@@ -9,9 +9,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/config"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/luks"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
+	"github.com/convexio/nanomdm-agent/internal/config"
+	"github.com/convexio/nanomdm-agent/internal/luks"
+	"github.com/convexio/nanomdm-agent/internal/mdmclient"
 )
 
 const profilesFilename = "profiles.json"
@@ -101,7 +101,7 @@ func (h *CommandHandler) Handle(ctx context.Context, cmd *mdmclient.CommandEnvel
 			if cmsDER, meta, err := luks.LoadEscrow(h.StateDir); err == nil && len(cmsDER) > 0 {
 				sec["FDE_Enabled"] = true
 				sec["FDE_HasPersonalRecoveryKey"] = true
-				// Matches Apple's FileVault CMS PRK field read by enno/ops/mdm filevault.py.
+				// Matches Apple's FileVault CMS PRK field returned by macOS SecurityInfo.
 				sec["FDE_PersonalRecoveryKeyCMS"] = cmsDER
 				if meta != nil {
 					sec["LinuxLUKSDevice"] = meta.Device
@@ -176,7 +176,7 @@ func (h *CommandHandler) Handle(ctx context.Context, cmd *mdmclient.CommandEnvel
 		if err != nil {
 			return errorReport(h.UDID, cmd.CommandUUID, 500, fmt.Sprintf("rotate LUKS2 recovery key: %v", err))
 		}
-		// Matches Apple's RotateFileVaultKey response extracted by enno/ops/mdm filevault.py.
+		// Matches Apple's RotateFileVaultKey response payload format.
 		base["RotateResult"] = map[string]any{
 			"EncryptedNewRecoveryKey": cmsDER,
 		}

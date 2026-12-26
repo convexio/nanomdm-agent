@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to `nanomdm-agent` are documented in this file.
+
+## [Unreleased]
+
+### Added
+- Initial Linux MDM & Declarative Device Management (DDM) client for NanoMDM + KMFDDM (`enroll`, `sync`, `daemon`, `status`, `luks-escrow`, `unenroll`, `version`).
+- Apple FileVault-compatible LUKS2 CMS recovery key escrow (`FDERecoveryKeyEscrow`, `SecurityInfo.FDE_PersonalRecoveryKeyCMS`, `RotateFileVaultKey`, and `openssl cms -decrypt` break-glass interop).
+- Multi-distro platform support across Fedora Workstation / Atomic / `secureblue`, RHEL 9/10 & derivatives, Debian, Ubuntu, and Arch Linux / Omarchy:
+  - `rpm`, `dpkg-query`, `pacman`, and `flatpak` package inventory (`package-count`).
+  - SELinux and AppArmor LSM detection, `firewalld`/`ufw`/`nftables` detection, kernel `fips_enabled`, `update-crypto-policies`, and `bootc`/`rpm-ostree` image telemetry.
+  - Auto-detected CA trust stores (`/etc/pki/ca-trust/source/anchors`, `/etc/ca-certificates/trust-source/anchors`, `/usr/local/share/ca-certificates`) with SELinux `restorecon -F`.
+  - SHA-256 detached PKCS#7 CMS `Mdm-Signature` headers.
+- Native Linux packaging (`nfpm` `.deb`, `.rpm`, `.pkg.tar.zst`), `systemd` service/timer/tmpfiles units, release workflow, and public GitHub mirror workflow.

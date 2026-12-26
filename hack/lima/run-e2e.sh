@@ -4,9 +4,9 @@ set -euo pipefail
 # End-to-end test inside a Fedora Lima VM against real scepserver, nanomdm, and kmfddm binaries.
 VM_NAME="${VM_NAME:-nanomdm-fedora-poc}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SCEP_REPO="${SCEP_REPO:-/var/home/gordon/repos/github.com/micromdm/scep}"
-NANOMDM_REPO="${NANOMDM_REPO:-/var/home/gordon/repos/github.com/micromdm/nanomdm}"
-KMFDDM_REPO="${KMFDDM_REPO:-/var/home/gordon/repos/github.com/jessepeterson/kmfddm}"
+SCEP_REPO="${SCEP_REPO:-$HOME/repos/github.com/micromdm/scep}"
+NANOMDM_REPO="${NANOMDM_REPO:-$HOME/repos/github.com/micromdm/nanomdm}"
+KMFDDM_REPO="${KMFDDM_REPO:-$HOME/repos/github.com/jessepeterson/kmfddm}"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT

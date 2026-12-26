@@ -31,9 +31,9 @@ case "$DISTRO" in
 esac
 
 VM_NAME="${VM_NAME:-nanomdm-${DISTRO}-poc}"
-SCEP_REPO="${SCEP_REPO:-/var/home/gordon/repos/github.com/micromdm/scep}"
-NANOMDM_REPO="${NANOMDM_REPO:-/var/home/gordon/repos/github.com/micromdm/nanomdm}"
-KMFDDM_REPO="${KMFDDM_REPO:-/var/home/gordon/repos/github.com/jessepeterson/kmfddm}"
+SCEP_REPO="${SCEP_REPO:-$HOME/repos/github.com/micromdm/scep}"
+NANOMDM_REPO="${NANOMDM_REPO:-$HOME/repos/github.com/micromdm/nanomdm}"
+KMFDDM_REPO="${KMFDDM_REPO:-$HOME/repos/github.com/jessepeterson/kmfddm}"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT

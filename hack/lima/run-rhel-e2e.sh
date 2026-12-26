@@ -12,9 +12,9 @@ set -euo pipefail
 VM_NAME="${VM_NAME:-nanomdm-rhel9-poc}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LIMA_TEMPLATE="${LIMA_TEMPLATE:-$REPO_ROOT/hack/lima/rhel-test.yaml}"
-SCEP_REPO="${SCEP_REPO:-/var/home/gordon/repos/github.com/micromdm/scep}"
-NANOMDM_REPO="${NANOMDM_REPO:-/var/home/gordon/repos/github.com/micromdm/nanomdm}"
-KMFDDM_REPO="${KMFDDM_REPO:-/var/home/gordon/repos/github.com/jessepeterson/kmfddm}"
+SCEP_REPO="${SCEP_REPO:-$HOME/repos/github.com/micromdm/scep}"
+NANOMDM_REPO="${NANOMDM_REPO:-$HOME/repos/github.com/micromdm/nanomdm}"
+KMFDDM_REPO="${KMFDDM_REPO:-$HOME/repos/github.com/jessepeterson/kmfddm}"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT

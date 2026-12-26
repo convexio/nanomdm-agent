@@ -21,11 +21,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/ddm"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/identity"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/luks"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
-	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/platform"
+	"github.com/convexio/nanomdm-agent/internal/ddm"
+	"github.com/convexio/nanomdm-agent/internal/identity"
+	"github.com/convexio/nanomdm-agent/internal/luks"
+	"github.com/convexio/nanomdm-agent/internal/mdmclient"
+	"github.com/convexio/nanomdm-agent/internal/platform"
 
 	"github.com/alexedwards/flow"
 	kitlog "github.com/go-kit/kit/log"

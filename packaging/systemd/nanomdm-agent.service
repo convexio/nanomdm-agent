@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/nanomdm-agent sync --state-dir /var/lib/nanomdm-agent
+ExecStart=/usr/bin/nanomdm-agent sync --state-dir /var/lib/nanomdm-agent
 StateDirectory=nanomdm-agent
 StateDirectoryMode=0700
 NoNewPrivileges=true

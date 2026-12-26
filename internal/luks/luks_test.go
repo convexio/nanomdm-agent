@@ -71,7 +71,7 @@ func TestGenerateAndCMSEncryptDecryptWithOpenSSL(t *testing.T) {
 		t.Fatalf("Go decrypt mismatch: got %q want %q", gotGo, rk)
 	}
 
-	// 2. OpenSSL CMS interop (exact command used by enno/ops/mdm filevault.py).
+	// 2. OpenSSL CMS interop (standard Apple FileVault PRK break-glass decryption command).
 	if _, err := exec.LookPath("openssl"); err != nil {
 		t.Skip("openssl not installed")
 	}

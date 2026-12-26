@@ -1,4 +1,4 @@
-module afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent
+module github.com/convexio/nanomdm-agent
 
 go 1.27
 
