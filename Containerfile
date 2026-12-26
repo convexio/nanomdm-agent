@@ -2,7 +2,7 @@
 # Multi-purpose OCI image for nanomdm-agent:
 #   1. Standalone scratch binary (UID 10001)
 #   2. Single-line OCI layer for bootc / secureblue / Fedora Atomic / RHEL Image Mode:
-#        COPY --from=ghcr.io/convexio/nanomdm-agent:0.1.0 /usr/ /usr/
+#        COPY --from=ghcr.io/convexio/nanomdm-agent:0.2.0 /usr/ /usr/
 FROM docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 
 ARG VERSION=0.1.0-dev
