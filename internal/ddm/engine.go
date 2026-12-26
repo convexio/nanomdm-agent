@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/luks"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/platform"
 )
@@ -574,12 +575,24 @@ func (e *Engine) SendStatusReport(ctx context.Context, st *State) error {
 
 	linuxTelemetry := map[string]any{
 		"luks-enabled":     snap.Security.LUKSEnabled,
+		"luks-escrowed":    false,
 		"selinux-mode":     snap.Security.SELinuxMode,
 		"secure-boot":      snap.Security.SecureBoot,
 		"firewalld-active": snap.Security.FirewalldActive,
 		"kernel":           snap.Kernel,
 		"rpm-count":        snap.RPMCount,
 		"agent-version":    e.AgentVersion,
+	}
+	if e.StateDir != "" {
+		if cmsDER, meta, err := luks.LoadEscrow(e.StateDir); err == nil && len(cmsDER) > 0 {
+			linuxTelemetry["luks-escrowed"] = true
+			if meta != nil {
+				linuxTelemetry["luks-escrow-cert-sha256"] = meta.EscrowCertSHA256
+				linuxTelemetry["luks-device"] = meta.Device
+				linuxTelemetry["luks-keyslot"] = meta.Keyslot
+				linuxTelemetry["luks-escrowed-at"] = meta.EscrowedAt.Format(time.RFC3339)
+			}
+		}
 	}
 	if snap.Security.BootcImage != "" {
 		linuxTelemetry["bootc-image"] = snap.Security.BootcImage

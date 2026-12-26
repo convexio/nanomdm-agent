@@ -28,8 +28,13 @@ mise run build
 
 # Inspect local enrollment & convergence status
 ./dist/nanomdm-agent status
+
+# Enroll or rotate a LUKS2 recovery keyslot and CMS-encrypt it for Apple-compatible MDM escrow
+./dist/nanomdm-agent luks-escrow --escrow-cert escrow.pem --unlock-key-file /run/luks.pass
 ```
 
-## Lima VM End-to-End Testing (Fedora)
+## VM End-to-End Testing (Fedora & secureblue + LUKS2)
 
-See [hack/lima/fedora-test.yaml](hack/lima/fedora-test.yaml) and `hack/lima/run-e2e.sh` to boot a Fedora VM, run real `scepserver` + `nanomdm` + `kmfddm`, enroll the VM, sync DDM declarations, and verify status reports in KMFDDM.
+- **Fedora 45 (Lima):** See [hack/lima/fedora-test.yaml](hack/lima/fedora-test.yaml) and [hack/lima/run-e2e.sh](hack/lima/run-e2e.sh) to boot a Fedora VM, run real `scepserver` + `nanomdm` + `kmfddm`, enroll the VM, sync DDM declarations, and verify status reports in KMFDDM.
+- **secureblue + LUKS2 Escrow (QEMU/KVM):** See [hack/secureblue/run-e2e.sh](hack/secureblue/run-e2e.sh) to boot a real `ghcr.io/secureblue/securecore-main-hardened` VM (immutable `bootc`/OSTree, SELinux enforcing, `run0` without SUID `sudo`), attach a real LUKS2 volume, enroll/rotate recovery keyslots via `luks-escrow` and remote `RotateFileVaultKey`, decrypt via `openssl cms -decrypt`, and prove break-glass unlock + old-slot retirement with `cryptsetup`.
+

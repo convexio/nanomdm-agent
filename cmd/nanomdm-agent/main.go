@@ -18,6 +18,7 @@ import (
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/config"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/ddm"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/identity"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/luks"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
 	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/platform"
 	"github.com/google/uuid"
@@ -59,6 +60,8 @@ func run(args []string) int {
 		err = cmdDaemon(ctx, logger, args[1:])
 	case "status":
 		err = cmdStatus(ctx, args[1:])
+	case "luks-escrow":
+		err = cmdLUKSEscrow(ctx, logger, args[1:])
 	case "unenroll":
 		err = cmdUnenroll(ctx, logger, args[1:])
 	default:
@@ -87,8 +90,9 @@ Commands:
   enroll     Enroll host via SCEP and send Authenticate + TokenUpdate to NanoMDM
   sync       Drain queued MDM commands and reconcile KMFDDM declarations once
   daemon     Run periodic sync loop until SIGINT/SIGTERM
-  status     Print enrollment, certificate, DDM convergence, and posture status
-  unenroll   Send CheckOut check-in to NanoMDM
+  status       Print enrollment, certificate, DDM convergence, and posture status
+  luks-escrow  Enroll or rotate a LUKS2 recovery keyslot and CMS-encrypt it for MDM escrow
+  unenroll     Send CheckOut check-in to NanoMDM
   version    Print version and commit`)
 }
 
@@ -326,6 +330,9 @@ func runSyncOnce(ctx context.Context, logger *slog.Logger, stateDir string, forc
 	handler := &platform.CommandHandler{
 		UDID:             cfg.UDID,
 		SerialNumber:     cfg.SerialNumber,
+		StateDir:         cfg.StateDir,
+		LUKSDevice:       cfg.LUKSDevice,
+		LUKSMapper:       cfg.LUKSMapper,
 		IdentityCert:     id.Cert,
 		Collector:        collector,
 		Actuator:         actuator,
@@ -405,6 +412,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 		return err
 	}
 	snap := platform.NewCollector("/", nil).Collect(ctx)
+	_, escrowMeta, _ := luks.LoadEscrow(cfg.StateDir)
 
 	out := map[string]any{
 		"udid":               cfg.UDID,
@@ -417,6 +425,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 		"last_ddm_sync":      st.LastSync,
 		"applied_count":      len(st.Applied),
 		"applied":            st.Applied,
+		"luks_escrow":        escrowMeta,
 		"host":               snap,
 	}
 
@@ -435,8 +444,117 @@ func cmdStatus(ctx context.Context, args []string) error {
 	fmt.Printf("DeclarationsToken:  %s\n", st.DeclarationsToken)
 	fmt.Printf("Applied Decl Count: %d\n", len(st.Applied))
 	fmt.Printf("OS:                 %s (%s)\n", snap.OSMarketingName, snap.Kernel)
+	if snap.Security.BootcImage != "" {
+		fmt.Printf("Bootc Image:        %s\n", snap.Security.BootcImage)
+	}
 	fmt.Printf("Security:           LUKS=%t SELinux=%s SecureBoot=%t Firewalld=%t\n",
 		snap.Security.LUKSEnabled, snap.Security.SELinuxMode, snap.Security.SecureBoot, snap.Security.FirewalldActive)
+	if escrowMeta != nil {
+		fmt.Printf("LUKS Escrow:        device=%s slot=%d cert=%s rotations=%d\n",
+			escrowMeta.Device, escrowMeta.Keyslot, escrowMeta.EscrowCertSHA256[:12], escrowMeta.RotationCount)
+	}
+	return nil
+}
+
+func cmdLUKSEscrow(ctx context.Context, logger *slog.Logger, args []string) error {
+	fs := flag.NewFlagSet("luks-escrow", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
+	device := fs.String("device", "", "LUKS2 backing block device (auto-detected if omitted)")
+	mapper := fs.String("mapper", "", "active dm-crypt mapper name (for volume-key rotation)")
+	escrowCertPath := fs.String("escrow-cert", "", "path to PEM or DER escrow certificate")
+	profilePath := fs.String("profile", "", "path to Apple FDERecoveryKeyEscrow .mobileconfig profile")
+	unlockKeyFile := fs.String("unlock-key-file", "", "optional existing LUKS passphrase/keyfile path")
+	syncAfter := fs.Bool("sync", true, "run a forced DDM status report after escrow if enrolled")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var certBytes []byte
+	switch {
+	case *escrowCertPath != "":
+		var err error
+		certBytes, err = os.ReadFile(*escrowCertPath)
+		if err != nil {
+			return fmt.Errorf("read escrow cert: %w", err)
+		}
+	case *profilePath != "":
+		raw, err := os.ReadFile(*profilePath)
+		if err != nil {
+			return fmt.Errorf("read escrow profile: %w", err)
+		}
+		_, certBytes, err = config.ParseEscrowProfile(raw)
+		if err != nil {
+			return err
+		}
+		if len(certBytes) == 0 {
+			return errors.New("profile did not contain a com.apple.security.FDERecoveryKeyEscrow certificate")
+		}
+	default:
+		savedCert, err := luks.LoadEscrowCert(*stateDir)
+		if err != nil {
+			return fmt.Errorf("no --escrow-cert/--profile provided and no saved escrow cert in %s: %w", *stateDir, err)
+		}
+		certBytes = savedCert.Raw
+	}
+
+	escrowCert, err := luks.ParseCertificate(certBytes)
+	if err != nil {
+		return fmt.Errorf("parse escrow cert: %w", err)
+	}
+	if err := luks.SaveEscrowCert(*stateDir, escrowCert); err != nil {
+		return err
+	}
+
+	var unlockKey []byte
+	if *unlockKeyFile != "" {
+		raw, err := os.ReadFile(*unlockKeyFile)
+		if err != nil {
+			return fmt.Errorf("read unlock key file: %w", err)
+		}
+		unlockKey = raw
+	}
+
+	_, meta, err := luks.EnrollOrRotate(ctx, luks.EnrollOptions{
+		StateDir:   *stateDir,
+		Device:     *device,
+		MapperName: *mapper,
+		EscrowCert: escrowCert,
+		UnlockKey:  unlockKey,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Persist explicit device/mapper into config.json if enrolled so subsequent RotateFileVaultKey commands reuse them.
+	if cfg, err := config.Load(*stateDir); err == nil {
+		changed := false
+		if *device != "" && cfg.LUKSDevice != *device {
+			cfg.LUKSDevice = *device
+			changed = true
+		}
+		if *mapper != "" && cfg.LUKSMapper != *mapper {
+			cfg.LUKSMapper = *mapper
+			changed = true
+		}
+		if changed {
+			_ = config.Save(cfg)
+		}
+	}
+
+	logger.Info("LUKS2 recovery key escrowed",
+		"device", meta.Device,
+		"keyslot", meta.Keyslot,
+		"escrow_cert_sha256", meta.EscrowCertSHA256,
+		"rotation_count", meta.RotationCount,
+	)
+
+	if *syncAfter {
+		if _, err := config.Load(*stateDir); err == nil {
+			if err := runSyncOnce(ctx, logger, *stateDir, true, false, false); err != nil {
+				logger.Warn("post-escrow DDM sync failed", "err", err)
+			}
+		}
+	}
 	return nil
 }
 

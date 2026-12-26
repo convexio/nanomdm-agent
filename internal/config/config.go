@@ -35,6 +35,8 @@ type Config struct {
 	PushTokenHex     string        `json:"push_token_hex"`
 	StateDir         string        `json:"state_dir"`
 	ManagedRoot      string        `json:"managed_root,omitempty"`
+	LUKSDevice       string        `json:"luks_device,omitempty"`
+	LUKSMapper       string        `json:"luks_mapper,omitempty"`
 	PollInterval     time.Duration `json:"poll_interval"`
 	AllowDestructive bool          `json:"allow_destructive,omitempty"`
 }
@@ -189,6 +191,47 @@ func ParseMobileConfig(raw []byte) (*EnrollmentProfile, error) {
 		return nil, errors.New("mobileconfig missing com.apple.mdm ServerURL")
 	}
 	return ep, nil
+}
+
+// ParseEscrowProfile extracts the FileVault/LUKS escrow certificate DER bytes from an Apple
+// configuration profile containing com.apple.security.FDERecoveryKeyEscrow + com.apple.security.pkcs1.
+func ParseEscrowProfile(raw []byte) (identifier string, certDER []byte, err error) {
+	xmlBytes := extractXMLPlist(raw)
+	if len(xmlBytes) == 0 {
+		return "", nil, errors.New("no XML plist found in profile")
+	}
+	var root struct {
+		PayloadIdentifier string `plist:"PayloadIdentifier"`
+		PayloadContent    []struct {
+			PayloadType            string `plist:"PayloadType"`
+			PayloadUUID            string `plist:"PayloadUUID"`
+			PayloadContent         []byte `plist:"PayloadContent"`
+			EncryptCertPayloadUUID string `plist:"EncryptCertPayloadUUID"`
+		} `plist:"PayloadContent"`
+	}
+	if err := plist.Unmarshal(xmlBytes, &root); err != nil {
+		return "", nil, fmt.Errorf("unmarshal profile plist: %w", err)
+	}
+	certsByUUID := make(map[string][]byte)
+	var targetUUID string
+	for _, p := range root.PayloadContent {
+		switch p.PayloadType {
+		case "com.apple.security.pkcs1", "com.apple.security.root":
+			if p.PayloadUUID != "" && len(p.PayloadContent) > 0 {
+				certsByUUID[p.PayloadUUID] = p.PayloadContent
+			}
+		case "com.apple.security.FDERecoveryKeyEscrow":
+			targetUUID = p.EncryptCertPayloadUUID
+		}
+	}
+	if targetUUID == "" {
+		return root.PayloadIdentifier, nil, nil
+	}
+	certDER = certsByUUID[targetUUID]
+	if len(certDER) == 0 {
+		return root.PayloadIdentifier, nil, fmt.Errorf("escrow profile references missing EncryptCertPayloadUUID %q", targetUUID)
+	}
+	return root.PayloadIdentifier, certDER, nil
 }
 
 func extractXMLPlist(raw []byte) []byte {

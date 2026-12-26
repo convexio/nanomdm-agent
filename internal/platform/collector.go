@@ -232,25 +232,44 @@ func (c *Collector) detectFirewalld(ctx context.Context) bool {
 }
 
 func (c *Collector) detectBootcImage(ctx context.Context) string {
-	out, err := c.Runner.Run(ctx, "bootc", "status", "--json")
-	if err != nil || len(out) == 0 {
-		return ""
-	}
-	var parsed struct {
-		Status struct {
-			Booted struct {
-				Image struct {
+	if out, err := c.Runner.Run(ctx, "bootc", "status", "--json"); err == nil && len(out) > 0 {
+		var parsed struct {
+			Status struct {
+				Booted struct {
 					Image struct {
-						Image string `json:"image"`
+						Image struct {
+							Image string `json:"image"`
+						} `json:"image"`
 					} `json:"image"`
-				} `json:"image"`
-			} `json:"booted"`
-		} `json:"status"`
+				} `json:"booted"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal(out, &parsed); err == nil && parsed.Status.Booted.Image.Image.Image != "" {
+			return parsed.Status.Booted.Image.Image.Image
+		}
 	}
-	if err := json.Unmarshal(out, &parsed); err != nil {
-		return ""
+	if out, err := c.Runner.Run(ctx, "rpm-ostree", "status", "--json"); err == nil && len(out) > 0 {
+		var parsed struct {
+			Deployments []struct {
+				Booted                  bool   `json:"booted"`
+				ContainerImageReference string `json:"container-image-reference"`
+				Origin                  string `json:"origin"`
+			} `json:"deployments"`
+		}
+		if err := json.Unmarshal(out, &parsed); err == nil {
+			for _, d := range parsed.Deployments {
+				if d.Booted {
+					if d.ContainerImageReference != "" {
+						return d.ContainerImageReference
+					}
+					if d.Origin != "" {
+						return d.Origin
+					}
+				}
+			}
+		}
 	}
-	return parsed.Status.Booted.Image.Image.Image
+	return ""
 }
 
 func parseOSRelease(path string) map[string]string {
