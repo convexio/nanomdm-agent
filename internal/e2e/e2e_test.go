@@ -216,6 +216,7 @@ func TestEndToEndScepNanoMDMKMFDDMAndAuthProxy(t *testing.T) {
 	writeFile(t, filepath.Join(fakeRoot, "etc/os-release"), `NAME="Fedora Linux"
 ID=fedora
 VERSION_ID=42
+PLATFORM_ID="platform:f42"
 VARIANT_ID=workstation
 PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 `)
@@ -223,6 +224,8 @@ PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 	writeFile(t, filepath.Join(fakeRoot, "sys/class/dmi/id/sys_vendor"), "LENOVO\n")
 	writeFile(t, filepath.Join(fakeRoot, "sys/class/dmi/id/product_name"), "ThinkPad X1 Carbon\n")
 	writeFile(t, filepath.Join(fakeRoot, "sys/fs/selinux/enforce"), "1\n")
+	writeFile(t, filepath.Join(fakeRoot, "proc/sys/crypto/fips_enabled"), "0\n")
+	writeFile(t, filepath.Join(fakeRoot, "etc/crypto-policies/state/current"), "DEFAULT\n")
 	writeFile(t, filepath.Join(fakeRoot, "sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"), string([]byte{6, 0, 0, 0, 1}))
 
 	runner := fakeRunner{
@@ -438,6 +441,15 @@ PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 	}
 	if valMap[".StatusItems.device.x-linux.selinux-mode"] != "enforcing" {
 		t.Errorf("expected selinux-mode=enforcing in KMFDDM status_values, got %+v", valMap)
+	}
+	if valMap[".StatusItems.device.x-linux.os-id"] != "fedora" {
+		t.Errorf("expected os-id=fedora in KMFDDM status_values, got %+v", valMap)
+	}
+	if valMap[".StatusItems.device.x-linux.platform-id"] != "platform:f42" {
+		t.Errorf("expected platform-id=platform:f42 in KMFDDM status_values, got %+v", valMap)
+	}
+	if valMap[".StatusItems.device.x-linux.crypto-policy"] != "DEFAULT" {
+		t.Errorf("expected crypto-policy=DEFAULT in KMFDDM status_values, got %+v", valMap)
 	}
 
 	// 9. Second sync with unchanged tokens must be a no-op (zero extra /authproxy/ fetches).

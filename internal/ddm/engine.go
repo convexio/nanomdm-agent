@@ -486,7 +486,7 @@ func (e *Engine) applyConfiguration(ctx context.Context, decl Declaration, asset
 				perm = os.FileMode(parsed)
 			}
 		}
-		files, err := e.Actuator.ApplyManagedFile(payload.Path, data, perm)
+		files, err := e.Actuator.ApplyManagedFile(ctx, payload.Path, data, perm)
 		if err != nil {
 			return invalidRecord(rec, err)
 		}
@@ -579,9 +579,19 @@ func (e *Engine) SendStatusReport(ctx context.Context, st *State) error {
 		"selinux-mode":     snap.Security.SELinuxMode,
 		"secure-boot":      snap.Security.SecureBoot,
 		"firewalld-active": snap.Security.FirewalldActive,
+		"fips-mode":        snap.Security.FIPSMode,
 		"kernel":           snap.Kernel,
 		"rpm-count":        snap.RPMCount,
 		"agent-version":    e.AgentVersion,
+	}
+	if snap.OSID != "" {
+		linuxTelemetry["os-id"] = snap.OSID
+	}
+	if snap.PlatformID != "" {
+		linuxTelemetry["platform-id"] = snap.PlatformID
+	}
+	if snap.Security.CryptoPolicy != "" {
+		linuxTelemetry["crypto-policy"] = snap.Security.CryptoPolicy
 	}
 	if e.StateDir != "" {
 		if cmsDER, meta, err := luks.LoadEscrow(e.StateDir); err == nil && len(cmsDER) > 0 {

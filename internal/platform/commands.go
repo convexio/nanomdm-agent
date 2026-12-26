@@ -87,6 +87,10 @@ func (h *CommandHandler) Handle(ctx context.Context, cmd *mdmclient.CommandEnvel
 			},
 			"LinuxSELinuxMode": snap.Security.SELinuxMode,
 			"LinuxSecureBoot":  snap.Security.SecureBoot,
+			"LinuxFIPSMode":    snap.Security.FIPSMode,
+		}
+		if snap.Security.CryptoPolicy != "" {
+			sec["LinuxCryptoPolicy"] = snap.Security.CryptoPolicy
 		}
 		if h.StateDir != "" {
 			if cmsDER, meta, err := luks.LoadEscrow(h.StateDir); err == nil && len(cmsDER) > 0 {

@@ -98,6 +98,96 @@ func TestActuatorTarGzAndTraversalRejection(t *testing.T) {
 	}
 }
 
+func TestCollectorReadsRHELSnapshot(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, "etc/os-release"), `NAME="Red Hat Enterprise Linux"
+VERSION="9.5 (Plow)"
+ID="rhel"
+ID_LIKE="fedora"
+VERSION_ID="9.5"
+PLATFORM_ID="platform:el9"
+PRETTY_NAME="Red Hat Enterprise Linux 9.5 (Plow)"
+`)
+	mustWrite(t, filepath.Join(root, "etc/hostname"), "rhel9-wks-01\n")
+	mustWrite(t, filepath.Join(root, "sys/class/dmi/id/sys_vendor"), "Dell Inc.\n")
+	mustWrite(t, filepath.Join(root, "sys/class/dmi/id/product_name"), "Precision 5690\n")
+	mustWrite(t, filepath.Join(root, "sys/fs/selinux/enforce"), "1\n")
+	mustWrite(t, filepath.Join(root, "proc/sys/crypto/fips_enabled"), "1\n")
+	mustWrite(t, filepath.Join(root, "etc/crypto-policies/state/current"), "FIPS\n")
+
+	runner := fakeRunner{
+		outputs: map[string][]byte{
+			"uname -r":                       []byte("5.14.0-503.14.1.el9_5.x86_64\n"),
+			"lsblk -rn -o TYPE":              []byte("disk\npart\ncrypt\nlvm\n"),
+			"systemctl is-active firewalld":  []byte("active\n"),
+			"rpm -qa --qf %{NAME}\t%{EVR}\n": []byte("kernel-core\t5.14.0-503.14.1.el9_5\nsystemd\t252-46.el9_5\n"),
+			"getenforce":                     []byte("Enforcing\n"),
+			"update-crypto-policies --show":  []byte("FIPS\n"),
+		},
+	}
+
+	snap := NewCollector(root, runner).Collect(context.Background())
+	if snap.OSFamily != "RHEL" {
+		t.Errorf("OSFamily = %q, want RHEL", snap.OSFamily)
+	}
+	if snap.OSID != "rhel" || snap.PlatformID != "platform:el9" {
+		t.Errorf("OSID=%q PlatformID=%q, want rhel / platform:el9", snap.OSID, snap.PlatformID)
+	}
+	if snap.OSVersion != "9.5" {
+		t.Errorf("OSVersion = %q, want 9.5", snap.OSVersion)
+	}
+	if !snap.Security.FIPSMode {
+		t.Errorf("expected FIPSMode=true")
+	}
+	if snap.Security.CryptoPolicy != "FIPS" {
+		t.Errorf("CryptoPolicy = %q, want FIPS", snap.Security.CryptoPolicy)
+	}
+}
+
+func TestNormalizeOSFamilyRHELClones(t *testing.T) {
+	cases := map[string]string{
+		"rhel":      "RHEL",
+		"rocky":     "Rocky",
+		"almalinux": "AlmaLinux",
+		"centos":    "CentOS",
+		"fedora":    "Fedora",
+		"ol":        "OracleLinux",
+		"":          "Linux",
+	}
+	for id, want := range cases {
+		if got := normalizeOSFamily(id); got != want {
+			t.Errorf("normalizeOSFamily(%q) = %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestActuatorRHELServiceTargets(t *testing.T) {
+	root := t.TempDir()
+	act := NewActuator(root, fakeRunner{})
+
+	nmArchive := buildTarGz(t, map[string]string{
+		"99-convexio-dns.conf": "[main]\ndns=default\n",
+	})
+	files, err := act.ApplyServiceConfig(context.Background(), "rhel-nm-conf", "com.redhat.networkmanager-conf", nmArchive, "application/gzip")
+	if err != nil {
+		t.Fatalf("ApplyServiceConfig nm-conf: %v", err)
+	}
+	if len(files) != 1 || !strings.HasSuffix(files[0], "etc/NetworkManager/conf.d/99-convexio-dns.conf") {
+		t.Fatalf("unexpected nm-conf files: %v", files)
+	}
+
+	cpArchive := buildTarGz(t, map[string]string{
+		"CONVEXIO-NO-SHA1.pmod": "hash = -SHA1\n",
+	})
+	cpFiles, err := act.ApplyServiceConfig(context.Background(), "rhel-crypto", "com.redhat.crypto-policies", cpArchive, "application/gzip")
+	if err != nil {
+		t.Fatalf("ApplyServiceConfig crypto-policies: %v", err)
+	}
+	if len(cpFiles) != 1 || !strings.HasSuffix(cpFiles[0], "etc/crypto-policies/policies/modules/CONVEXIO-NO-SHA1.pmod") {
+		t.Fatalf("unexpected crypto-policies files: %v", cpFiles)
+	}
+}
+
 func buildTarGz(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
