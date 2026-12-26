@@ -105,7 +105,7 @@ func TestEndToEndScepNanoMDMKMFDDMAndAuthProxy(t *testing.T) {
 	}
 	signer := scepserver.StaticChallengeMiddleware(
 		scepChallenge,
-		scepserver.SignCSRAdapter(scepdepot.NewSigner(fd, scepdepot.WithValidityDays(365))),
+		scepserver.SignCSRAdapter(scepdepot.NewSigner(fd, scepdepot.WithValidityDays(365), scepdepot.WithAllowRenewalDays(0))),
 	)
 	scepSvc, err := scepserver.NewService(caCert, caKey, signer)
 	if err != nil {
@@ -480,8 +480,6 @@ PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 	}
 
 	// 11. Verify certauth rejects a different CA-issued cert impersonating the same UDID!
-	impostorKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-	_ = impostorKey
 	impostorID, err := identity.EnrollSCEP(ctx, identity.SCEPOptions{
 		ServerURL:  scepSrv.URL + "/scep",
 		Challenge:  scepChallenge,
@@ -496,8 +494,51 @@ PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
 		t.Fatal("expected NanoMDM certauth to reject impostor cert for already-enrolled UDID")
 	}
 
-	// 12. Clean CheckOut.
-	if err := client.CheckOut(ctx, udid, linuxTopic); err != nil {
+	// 11b. Verify RFC 8894 SCEP RenewalReq + NanoMDM Authenticate/TokenUpdate certauth re-association!
+	renewedID, err := identity.EnrollSCEP(ctx, identity.SCEPOptions{
+		ServerURL:    scepSrv.URL + "/scep",
+		Challenge:    scepChallenge,
+		CommonName:   udid,
+		KeyBits:      2048,
+		ExistingCert: reloadedID.Cert,
+		ExistingKey:  reloadedID.Key,
+	})
+	if err != nil {
+		t.Fatalf("EnrollSCEP RenewalReq: %v", err)
+	}
+	if renewedID.SHA256Hex() == reloadedID.SHA256Hex() {
+		t.Fatal("expected renewed certificate to have a new SHA-256 fingerprint")
+	}
+	renewedClient := mdmclient.New(nanoSrv.URL+"/mdm", nanoSrv.URL+"/mdm", true, renewedID, nanoSrv.Client())
+	if err := renewedClient.Authenticate(ctx, &mdmclient.AuthenticateRequest{
+		UDID:         udid,
+		Topic:        linuxTopic,
+		SerialNumber: serial,
+		OSVersion:    snap.OSVersion,
+		BuildVersion: snap.BuildVersion,
+		ProductName:  snap.ProductName,
+		ModelName:    snap.ModelName,
+	}); err != nil {
+		t.Fatalf("Authenticate with renewed cert: %v", err)
+	}
+	if err := renewedClient.TokenUpdate(ctx, &mdmclient.TokenUpdateRequest{
+		UDID:      udid,
+		Topic:     linuxTopic,
+		PushMagic: "11111111-2222-3333-4444-555555555555",
+		Token:     pushToken,
+	}); err != nil {
+		t.Fatalf("TokenUpdate with renewed cert: %v", err)
+	}
+	// Verify renewed cert can poll commands and old cert is now rejected by certauth.
+	if _, err := renewedClient.ReportAndFetch(ctx, map[string]any{"UDID": udid, "Status": "Idle"}); err != nil {
+		t.Fatalf("ReportAndFetch with renewed cert: %v", err)
+	}
+	if _, err := client.ReportAndFetch(ctx, map[string]any{"UDID": udid, "Status": "Idle"}); err == nil {
+		t.Fatal("expected NanoMDM certauth to reject previous certificate after renewal re-association")
+	}
+
+	// 12. Clean CheckOut with renewed cert.
+	if err := renewedClient.CheckOut(ctx, udid, linuxTopic); err != nil {
 		t.Fatalf("CheckOut: %v", err)
 	}
 }

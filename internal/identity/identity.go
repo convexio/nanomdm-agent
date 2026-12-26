@@ -122,6 +122,14 @@ func (id *Identity) SHA256Hex() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// NeedsRenewal reports whether the identity certificate expires within window of now.
+func (id *Identity) NeedsRenewal(now time.Time, window time.Duration) bool {
+	if id == nil || id.Cert == nil {
+		return true
+	}
+	return id.Cert.NotAfter.Sub(now) <= window
+}
+
 // TLSCertificate adapts Identity into a tls.Certificate for mTLS connections.
 func (id *Identity) TLSCertificate() tls.Certificate {
 	return tls.Certificate{
@@ -226,8 +234,10 @@ type SCEPOptions struct {
 	Organization string
 	KeyBits      int
 	HTTPClient   *http.Client
-	// ExistingCert enables RenewalReq when non-nil; otherwise PKCSReq with a self-signed bootstrap cert is used.
+	// ExistingCert and ExistingKey enable RFC 8894 RenewalReq when both are non-nil;
+	// otherwise PKCSReq with a self-signed bootstrap cert is used.
 	ExistingCert *x509.Certificate
+	ExistingKey  crypto.Signer
 }
 
 // EnrollSCEP generates a fresh RSA keypair and enrolls a client identity certificate via SCEP.
@@ -280,9 +290,11 @@ func EnrollSCEP(ctx context.Context, opts SCEPOptions) (*Identity, error) {
 	}
 
 	signerCert := opts.ExistingCert
+	signerKey := opts.ExistingKey
 	msgType := scep.RenewalReq
-	if signerCert == nil {
+	if signerCert == nil || signerKey == nil {
 		msgType = scep.PKCSReq
+		signerKey = privKey
 		signerCert, err = createSelfSignedSigner(privKey, subject)
 		if err != nil {
 			return nil, fmt.Errorf("create SCEP self-signed cert: %w", err)
@@ -292,10 +304,10 @@ func EnrollSCEP(ctx context.Context, opts SCEPOptions) (*Identity, error) {
 	tmpl := &scep.PKIMessage{
 		MessageType: msgType,
 		Recipients:  caCerts,
-		SignerKey:   privKey,
+		SignerKey:   signerKey,
 		SignerCert:  signerCert,
 	}
-	if opts.Challenge != "" && msgType == scep.PKCSReq {
+	if opts.Challenge != "" {
 		tmpl.CSRReqMessage = &scep.CSRReqMessage{
 			ChallengePassword: opts.Challenge,
 		}
@@ -322,7 +334,7 @@ func EnrollSCEP(ctx context.Context, opts SCEPOptions) (*Identity, error) {
 	default:
 		return nil, fmt.Errorf("unexpected scep PKIStatus %q", respMsg.PKIStatus)
 	}
-	if err := respMsg.DecryptPKIEnvelope(signerCert, privKey); err != nil {
+	if err := respMsg.DecryptPKIEnvelope(signerCert, signerKey); err != nil {
 		return nil, fmt.Errorf("decrypt SCEP envelope: %w", err)
 	}
 	if respMsg.CertRepMessage == nil || respMsg.CertRepMessage.Certificate == nil {

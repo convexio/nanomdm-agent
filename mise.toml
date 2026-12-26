@@ -35,6 +35,10 @@ description = "Build native Linux .deb, .rpm, and .pkg.tar.zst packages via nfpm
 depends = ["build"]
 run = "bash scripts/build-linux-pkg.sh"
 
+[tasks.vuln]
+description = "Run govulncheck vulnerability scan"
+run = "go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./..."
+
 [tasks.check]
 description = "Full local CI parity check"
 depends = ["lint", "test", "build"]
