@@ -2,6 +2,7 @@
 Description=NanoMDM Linux MDM & DDM Agent Sync
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=/var/lib/nanomdm-agent/config.json
 
 [Service]
 Type=oneshot

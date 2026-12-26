@@ -1,0 +1,9 @@
+# Example Containerfile layering nanomdm-agent onto a secureblue / bootc image.
+ARG BASE_IMAGE=ghcr.io/secureblue/securecore-main-hardened:latest
+ARG AGENT_IMAGE=ghcr.io/convexio/nanomdm-agent:0.1.0
+
+FROM ${AGENT_IMAGE} AS agent
+FROM ${BASE_IMAGE}
+
+COPY --from=agent /usr/ /usr/
+RUN systemctl enable nanomdm-agent.timer

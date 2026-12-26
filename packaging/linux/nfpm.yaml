@@ -25,6 +25,10 @@ contents:
     dst: /usr/lib/tmpfiles.d/nanomdm-agent.conf
     file_info:
       mode: 0644
+  - src: packaging/linux/nanomdm-agent.preset
+    dst: /usr/lib/systemd/system-preset/80-nanomdm-agent.preset
+    file_info:
+      mode: 0644
   - dst: /var/lib/nanomdm-agent
     type: dir
     file_info:
