@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/micromdm/plist"
+	"github.com/smallstep/pkcs7"
 )
 
 const (
@@ -117,21 +119,35 @@ func Load(stateDir string) (*Config, error) {
 	return cfg, nil
 }
 
-// EnrollmentProfile represents the relevant SCEP and MDM fields extracted from an Apple .mobileconfig profile.
+// EnrollmentProfile represents the relevant SCEP, MDM, and metadata fields extracted
+// from an Apple .mobileconfig profile (unsigned XML or PKCS#7 CMS-signed DER).
 type EnrollmentProfile struct {
-	SCEPURL       string
-	SCEPChallenge string
-	SCEPKeySize   int
-	SCEPSubject   string
-	ServerURL     string
-	CheckInURL    string
-	SignMessage   bool
-	Topic         string
+	DisplayName      string
+	Organization     string
+	Description      string
+	Identifier       string
+	SCEPURL          string
+	SCEPChallenge    string
+	SCEPKeySize      int
+	SCEPSubject      string
+	ServerURL        string
+	CheckInURL       string
+	SignMessage      bool
+	Topic            string
+	Signed           bool
+	Verified         bool
+	SignerCommonName string
+	SignerOrg        string
+	VerifyError      string
 }
 
 type mobileConfigRoot struct {
-	PayloadType    string                `plist:"PayloadType"`
-	PayloadContent []mobileConfigPayload `plist:"PayloadContent"`
+	PayloadType         string                `plist:"PayloadType"`
+	PayloadDisplayName  string                `plist:"PayloadDisplayName"`
+	PayloadOrganization string                `plist:"PayloadOrganization"`
+	PayloadDescription  string                `plist:"PayloadDescription"`
+	PayloadIdentifier   string                `plist:"PayloadIdentifier"`
+	PayloadContent      []mobileConfigPayload `plist:"PayloadContent"`
 }
 
 type mobileConfigPayload struct {
@@ -143,10 +159,58 @@ type mobileConfigPayload struct {
 	Topic          string         `plist:"Topic"`
 }
 
-// ParseMobileConfig parses an unsigned XML .mobileconfig enrollment profile.
-// If the profile is CMS-signed, only the XML plist segment between <?xml and </plist> is extracted.
+// ParseMobileConfig parses an unsigned XML or PKCS#7 CMS-signed .mobileconfig enrollment profile,
+// verifying any CMS signature against the host's system CA trust store.
 func ParseMobileConfig(raw []byte) (*EnrollmentProfile, error) {
-	xmlBytes := extractXMLPlist(raw)
+	return ParseMobileConfigWithRoots(raw, nil)
+}
+
+// ParseMobileConfigWithRoots parses an unsigned XML or PKCS#7 CMS-signed .mobileconfig enrollment
+// profile. When roots is nil, the host's system certificate pool is used to verify CMS chains.
+func ParseMobileConfigWithRoots(raw []byte, roots *x509.CertPool) (*EnrollmentProfile, error) {
+	var (
+		xmlBytes         []byte
+		signed           bool
+		verified         bool
+		signerCN         string
+		signerOrg        string
+		verifyErrMessage string
+	)
+
+	trimmed := bytes.TrimSpace(raw)
+	if !bytes.HasPrefix(trimmed, []byte("<?xml")) && !bytes.HasPrefix(trimmed, []byte("<plist")) {
+		if p7, err := pkcs7.Parse(raw); err == nil && len(p7.Content) > 0 {
+			signed = true
+			if err := p7.Verify(); err != nil {
+				return nil, fmt.Errorf("mobileconfig CMS signature invalid: %w", err)
+			}
+			if signer := p7.GetOnlySigner(); signer != nil {
+				signerCN = strings.TrimSpace(signer.Subject.CommonName)
+				if len(signer.Subject.Organization) > 0 {
+					signerOrg = strings.TrimSpace(signer.Subject.Organization[0])
+				}
+			}
+			trustRoots := roots
+			if trustRoots == nil {
+				if sysRoots, sysErr := x509.SystemCertPool(); sysErr == nil {
+					trustRoots = sysRoots
+				}
+			}
+			if trustRoots != nil {
+				if err := p7.VerifyWithChain(trustRoots); err != nil {
+					verifyErrMessage = err.Error()
+				} else {
+					verified = true
+				}
+			} else {
+				verifyErrMessage = "system certificate pool unavailable"
+			}
+			xmlBytes = extractXMLPlist(p7.Content)
+		}
+	}
+	if len(xmlBytes) == 0 {
+		xmlBytes = extractXMLPlist(raw)
+	}
 	if len(xmlBytes) == 0 {
 		return nil, errors.New("no XML plist found in mobileconfig")
 	}
@@ -155,7 +219,16 @@ func ParseMobileConfig(raw []byte) (*EnrollmentProfile, error) {
 		return nil, fmt.Errorf("unmarshal mobileconfig plist: %w", err)
 	}
 	ep := &EnrollmentProfile{
-		SCEPKeySize: 2048,
+		DisplayName:      strings.TrimSpace(root.PayloadDisplayName),
+		Organization:     strings.TrimSpace(root.PayloadOrganization),
+		Description:      strings.TrimSpace(root.PayloadDescription),
+		Identifier:       strings.TrimSpace(root.PayloadIdentifier),
+		SCEPKeySize:      2048,
+		Signed:           signed,
+		Verified:         verified,
+		SignerCommonName: signerCN,
+		SignerOrg:        signerOrg,
+		VerifyError:      verifyErrMessage,
 	}
 	for _, p := range root.PayloadContent {
 		switch p.PayloadType {

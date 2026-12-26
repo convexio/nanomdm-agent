@@ -29,6 +29,9 @@ COPY --chmod=0644 packaging/systemd/nanomdm-agent.service /usr/lib/systemd/syste
 COPY --chmod=0644 packaging/systemd/nanomdm-agent.timer /usr/lib/systemd/system/nanomdm-agent.timer
 COPY --chmod=0644 packaging/linux/nanomdm-agent.tmpfiles /usr/lib/tmpfiles.d/nanomdm-agent.conf
 COPY --chmod=0644 packaging/linux/nanomdm-agent.preset /usr/lib/systemd/system-preset/80-nanomdm-agent.preset
+COPY --chmod=0644 packaging/desktop/nanomdm-agent-mime.xml /usr/share/mime/packages/nanomdm-agent.xml
+COPY --chmod=0644 packaging/desktop/de.convexio.nanomdm-agent.desktop /usr/share/applications/de.convexio.nanomdm-agent.desktop
+COPY --chmod=0644 packaging/desktop/de.convexio.nanomdm-agent.policy /usr/share/polkit-1/actions/de.convexio.nanomdm-agent.policy
 
 USER 10001:10001
 ENTRYPOINT ["/usr/bin/nanomdm-agent"]

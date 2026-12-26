@@ -8,8 +8,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/convexio/nanomdm-agent/internal/config"
 	"github.com/convexio/nanomdm-agent/internal/ddm"
+	"github.com/convexio/nanomdm-agent/internal/desktop"
 	"github.com/convexio/nanomdm-agent/internal/identity"
 	"github.com/convexio/nanomdm-agent/internal/luks"
 	"github.com/convexio/nanomdm-agent/internal/mdmclient"
@@ -54,6 +57,8 @@ func run(args []string) int {
 		return 0
 	case "enroll":
 		err = cmdEnroll(ctx, logger, args[1:])
+	case "enroll-gui":
+		err = cmdEnrollGUI(ctx, args[1:])
 	case "sync":
 		err = cmdSync(ctx, logger, args[1:])
 	case "daemon":
@@ -73,7 +78,7 @@ func run(args []string) int {
 	}
 
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, desktop.ErrCancelled) {
 			return 130
 		}
 		logger.Error("command failed", "cmd", args[0], "err", err)
@@ -90,6 +95,7 @@ Usage:
 
 Commands:
   enroll       Enroll host via SCEP and send Authenticate + TokenUpdate to NanoMDM
+  enroll-gui   Review a .mobileconfig in a desktop dialog and enroll via run0/pkexec
   sync         Drain queued MDM commands and reconcile KMFDDM declarations once
   daemon       Run periodic sync loop until SIGINT/SIGTERM
   status       Print enrollment, certificate, DDM convergence, and posture status
@@ -102,7 +108,7 @@ Commands:
 func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
-	profilePath := fs.String("profile", "", "path to Apple enroll.mobileconfig profile")
+	profilePath := fs.String("profile", "", "path to Apple enroll.mobileconfig profile (or '-' for stdin)")
 	serverURL := fs.String("server-url", "", "NanoMDM /mdm URL")
 	checkInURL := fs.String("checkin-url", "", "NanoMDM /checkin URL (defaults to server-url)")
 	scepURL := fs.String("scep-url", "", "SCEP server URL")
@@ -117,8 +123,17 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 	udidFlag := fs.String("udid", "", "override device UDID")
 	serialFlag := fs.String("serial", "", "override device serial number")
 	pollInterval := fs.Duration("poll-interval", config.DefaultPollInterval, "daemon poll interval")
+	requireSigned := fs.Bool("require-signed", false, "require a cryptographically signed and trusted .mobileconfig profile")
+	activate := fs.Bool("activate", false, "enable & start nanomdm-agent.timer and run an initial sync after enrollment")
+	force := fs.Bool("force", false, "overwrite an existing enrollment configuration")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if !*force {
+		if _, err := os.Stat(config.Path(*stateDir)); err == nil {
+			return fmt.Errorf("device is already enrolled (%s exists); run `nanomdm-agent unenroll` first or pass --force", config.Path(*stateDir))
+		}
 	}
 
 	cfg := &config.Config{
@@ -135,6 +150,9 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	challenge := *scepChallenge
 	if challenge == "" && *scepChallengeFile != "" {
+		if *profilePath == "-" && *scepChallengeFile == "-" {
+			return errors.New("cannot read both --profile and --scep-challenge-file from stdin ('-')")
+		}
 		secret, err := readSecretInput(*scepChallengeFile)
 		if err != nil {
 			return fmt.Errorf("read scep challenge file: %w", err)
@@ -144,13 +162,24 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 	keyBits := *scepKeyBits
 
 	if *profilePath != "" {
-		raw, err := os.ReadFile(*profilePath)
+		var (
+			raw []byte
+			err error
+		)
+		if *profilePath == "-" {
+			raw, err = io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
+		} else {
+			raw, err = os.ReadFile(*profilePath)
+		}
 		if err != nil {
 			return fmt.Errorf("read mobileconfig: %w", err)
 		}
 		ep, err := config.ParseMobileConfig(raw)
 		if err != nil {
 			return err
+		}
+		if *requireSigned && (!ep.Signed || !ep.Verified) {
+			return fmt.Errorf("mobileconfig signature verification failed: %s", desktop.FormatSignatureStatus(ep))
 		}
 		if cfg.ServerURL == "" {
 			cfg.ServerURL = ep.ServerURL
@@ -167,6 +196,8 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 		if ep.SCEPKeySize > keyBits {
 			keyBits = ep.SCEPKeySize
 		}
+	} else if *requireSigned {
+		return errors.New("--require-signed requires --profile")
 	}
 
 	if cfg.ServerURL == "" {
@@ -254,7 +285,42 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 		"cert_sha256", id.SHA256Hex(),
 		"state_dir", cfg.StateDir,
 	)
+
+	if *activate {
+		if _, err := exec.LookPath("systemctl"); err == nil {
+			if _, statErr := os.Stat("/run/systemd/system"); statErr == nil {
+				if out, err := exec.CommandContext(ctx, "systemctl", "enable", "--now", "nanomdm-agent.timer").CombinedOutput(); err != nil {
+					logger.Warn("failed to enable nanomdm-agent.timer", "err", err, "output", strings.TrimSpace(string(out)))
+				}
+			}
+		}
+		if err := cmdSync(ctx, logger, []string{"--state-dir", cfg.StateDir}); err != nil {
+			logger.Warn("initial post-enrollment sync failed", "err", err)
+		}
+	}
 	return nil
+}
+
+func cmdEnrollGUI(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("enroll-gui", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "agent state directory override")
+	topic := fs.String("topic", "", "synthetic Linux MDM topic override")
+	requireSigned := fs.Bool("require-signed", false, "require a cryptographically signed and trusted .mobileconfig profile")
+	force := fs.Bool("force", false, "allow overwriting an existing enrollment")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var profilePath string
+	if fs.NArg() > 0 {
+		profilePath = fs.Arg(0)
+	}
+	return desktop.RunEnrollGUI(ctx, desktop.Options{
+		ProfilePath:   profilePath,
+		StateDir:      *stateDir,
+		Topic:         *topic,
+		RequireSigned: *requireSigned,
+		Force:         *force,
+	})
 }
 
 func cmdSync(ctx context.Context, logger *slog.Logger, args []string) error {

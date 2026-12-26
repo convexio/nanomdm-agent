@@ -39,6 +39,23 @@ podman build -f Containerfile -t nanomdm-agent:local .
 ./dist/nanomdm-agent luks-escrow --escrow-cert escrow.pem --unlock-key-file /run/luks.pass
 ```
 
+## Desktop `.mobileconfig` Enrollment (GNOME / KDE / `secureblue`)
+
+Native packages (`.rpm`, `.deb`, `.pkg.tar.zst`) and the `ghcr.io/convexio/nanomdm-agent` OCI layer install Freedesktop XDG integration for `application/x-apple-aspen-config` (`*.mobileconfig`) and a Polkit policy:
+
+- Double-clicking an `enroll.mobileconfig` file in GNOME Files / KDE Dolphin — or clicking **Open** after downloading it in Firefox/Chrome (including Flatpak browsers via XDG Desktop Portal) — launches `nanomdm-agent enroll-gui <file>` as the unprivileged desktop user.
+- `enroll-gui` parses the profile and verifies any PKCS#7/CMS signature against system CA roots (`Signed & Verified` vs `Unsigned / Untrusted` warning), displays the organization and target MDM/SCEP URLs for confirmation, prompts for a SCEP challenge if not embedded, and then pipes the profile over `stdin` (`enroll --profile - --activate`) via `run0 --pipe` (SUID-free Polkit on Fedora 41+ / `secureblue` / RHEL 10 / Arch) or `pkexec` (EL9 / Ubuntu 24.04 / Debian).
+- After enrollment, `nanomdm-agent.timer` is enabled & started, an initial sync runs immediately, and if the downloaded `.mobileconfig` contained a plaintext SCEP challenge inside `$HOME`, the user is offered to delete it.
+
+For `bootc` / `secureblue` custom images, refresh the MIME & desktop caches during image build:
+
+```dockerfile
+COPY --from=ghcr.io/convexio/nanomdm-agent:0.2.0 /usr/ /usr/
+RUN systemctl enable nanomdm-agent.timer \
+ && update-mime-database /usr/share/mime \
+ && update-desktop-database /usr/share/applications
+```
+
 ## Immutable / `bootc` / `secureblue` OCI Layering
 
 Releases publish a Cosign-signed, multi-arch (`linux/amd64` + `linux/arm64`) minimal `scratch` OCI image to **`ghcr.io/convexio/nanomdm-agent`** (`~8.5 MB`, UID `10001`) carrying `/usr/bin/nanomdm-agent`, the hardened `systemd` service & timer, `tmpfiles.d` (`0700 /var/lib/nanomdm-agent`), and `80-nanomdm-agent.preset`. Layer it into any `bootc`, Fedora Atomic, RHEL Image Mode, or `secureblue` Containerfile in two lines:

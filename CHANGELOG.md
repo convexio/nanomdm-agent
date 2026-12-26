@@ -4,6 +4,10 @@ All notable changes to `nanomdm-agent` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Desktop `.mobileconfig` enrollment (`nanomdm-agent enroll-gui`): Freedesktop XDG MIME registration (`application/x-apple-aspen-config` / `*.mobileconfig`), `NoDisplay=true` `.desktop` handler, Polkit action policy, native `zenity`/`kdialog`/TTY review dialogs, Flatpak-safe `stdin` profile piping (`enroll --profile -`), SUID-free `run0 --pipe` / `pkexec` escalation, and optional post-enrollment removal of downloaded profiles with embedded SCEP challenges.
+- PKCS#7/CMS signature verification and metadata extraction (`PayloadDisplayName`, `PayloadOrganization`, `PayloadDescription`, signer CN/O & chain trust verification) for `.mobileconfig` enrollment profiles, plus `enroll --require-signed`, `--activate`, and `--force` overwrite protection.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
