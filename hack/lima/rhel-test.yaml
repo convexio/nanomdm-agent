@@ -1,0 +1,15 @@
+# Lima VM template for RHEL-family (EL9 / Rocky Linux 9) E2E testing of nanomdm-agent.
+# Override via LIMA_TEMPLATE (e.g. template:_images/rocky-10, template:_images/almalinux-9,
+# template:_images/centos-stream-10, or a local RHEL 9/10 qcow2 template).
+minimumLimaVersion: 2.0.0
+
+base:
+  - template:_images/rocky-9
+
+cpus: 2
+memory: 2GiB
+disk: 16GiB
+
+containerd:
+  system: false
+  user: false

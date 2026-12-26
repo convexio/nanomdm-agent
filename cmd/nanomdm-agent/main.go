@@ -444,11 +444,17 @@ func cmdStatus(ctx context.Context, args []string) error {
 	fmt.Printf("DeclarationsToken:  %s\n", st.DeclarationsToken)
 	fmt.Printf("Applied Decl Count: %d\n", len(st.Applied))
 	fmt.Printf("OS:                 %s (%s)\n", snap.OSMarketingName, snap.Kernel)
+	if snap.PlatformID != "" {
+		fmt.Printf("Platform ID:        %s\n", snap.PlatformID)
+	}
 	if snap.Security.BootcImage != "" {
 		fmt.Printf("Bootc Image:        %s\n", snap.Security.BootcImage)
 	}
-	fmt.Printf("Security:           LUKS=%t SELinux=%s SecureBoot=%t Firewalld=%t\n",
-		snap.Security.LUKSEnabled, snap.Security.SELinuxMode, snap.Security.SecureBoot, snap.Security.FirewalldActive)
+	fmt.Printf("Security:           LUKS=%t SELinux=%s SecureBoot=%t Firewalld=%t FIPS=%t\n",
+		snap.Security.LUKSEnabled, snap.Security.SELinuxMode, snap.Security.SecureBoot, snap.Security.FirewalldActive, snap.Security.FIPSMode)
+	if snap.Security.CryptoPolicy != "" {
+		fmt.Printf("Crypto Policy:      %s\n", snap.Security.CryptoPolicy)
+	}
 	if escrowMeta != nil {
 		fmt.Printf("LUKS Escrow:        device=%s slot=%d cert=%s rotations=%d\n",
 			escrowMeta.Device, escrowMeta.Keyslot, escrowMeta.EscrowCertSHA256[:12], escrowMeta.RotationCount)

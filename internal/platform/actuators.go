@@ -64,6 +64,7 @@ func (a *Actuator) ApplyCertificate(ctx context.Context, declarationID string, c
 		return nil, fmt.Errorf("write trust anchor: %w", err)
 	}
 	if a.ManagedRoot == "/" {
+		a.restoreSELinuxLabels(ctx, []string{dst})
 		_, _ = a.Runner.Run(ctx, "update-ca-trust", "extract")
 	}
 	return []string{dst}, nil
@@ -96,14 +97,17 @@ func (a *Actuator) ApplyServiceConfig(ctx context.Context, declarationID, servic
 		return nil, err
 	}
 
-	if a.ManagedRoot == "/" && len(reloadCmd) > 0 {
-		_, _ = a.Runner.Run(ctx, reloadCmd[0], reloadCmd[1:]...)
+	if a.ManagedRoot == "/" {
+		a.restoreSELinuxLabels(ctx, written)
+		if len(reloadCmd) > 0 {
+			_, _ = a.Runner.Run(ctx, reloadCmd[0], reloadCmd[1:]...)
+		}
 	}
 	return written, nil
 }
 
 // ApplyManagedFile writes a single declarative file relative to ManagedRoot (strictly sandboxed within ManagedRoot).
-func (a *Actuator) ApplyManagedFile(relPath string, content []byte, perm os.FileMode) ([]string, error) {
+func (a *Actuator) ApplyManagedFile(ctx context.Context, relPath string, content []byte, perm os.FileMode) ([]string, error) {
 	if perm == 0 {
 		perm = 0o644
 	}
@@ -116,6 +120,9 @@ func (a *Actuator) ApplyManagedFile(relPath string, content []byte, perm os.File
 	}
 	if err := os.WriteFile(dst, content, perm); err != nil {
 		return nil, fmt.Errorf("write managed file: %w", err)
+	}
+	if a.ManagedRoot == "/" {
+		a.restoreSELinuxLabels(ctx, []string{dst})
 	}
 	return []string{dst}, nil
 }
@@ -137,14 +144,26 @@ func (a *Actuator) RemoveFiles(ctx context.Context, serviceType string, paths []
 	return nil
 }
 
+func (a *Actuator) restoreSELinuxLabels(ctx context.Context, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	args := append([]string{"-F"}, paths...)
+	_, _ = a.Runner.Run(ctx, "restorecon", args...)
+}
+
 func (a *Actuator) serviceTarget(serviceType string) (string, os.FileMode, []string) {
 	switch serviceType {
-	case "org.fedoraproject.dconf":
+	case "org.fedoraproject.dconf", "com.redhat.dconf", "org.linux.dconf":
 		return filepath.Join(a.ManagedRoot, "etc/dconf/db/local.d"), 0o644, []string{"dconf", "update"}
-	case "org.fedoraproject.networkmanager":
+	case "org.fedoraproject.networkmanager", "com.redhat.networkmanager", "org.linux.networkmanager":
 		return filepath.Join(a.ManagedRoot, "etc/NetworkManager/system-connections"), 0o600, []string{"nmcli", "connection", "reload"}
-	case "org.fedoraproject.systemd-resolved":
+	case "com.redhat.networkmanager-conf", "org.linux.networkmanager-conf":
+		return filepath.Join(a.ManagedRoot, "etc/NetworkManager/conf.d"), 0o644, []string{"systemctl", "reload", "NetworkManager"}
+	case "org.fedoraproject.systemd-resolved", "org.linux.systemd-resolved":
 		return filepath.Join(a.ManagedRoot, "etc/systemd/resolved.conf.d"), 0o644, []string{"systemctl", "reload", "systemd-resolved"}
+	case "com.redhat.crypto-policies", "org.linux.crypto-policies":
+		return filepath.Join(a.ManagedRoot, "etc/crypto-policies/policies/modules"), 0o644, []string{"update-crypto-policies"}
 	default:
 		return filepath.Join(a.ManagedRoot, "etc/nanomdm-agent/services", sanitizeName(serviceType)), 0o644, nil
 	}

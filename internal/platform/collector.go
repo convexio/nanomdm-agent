@@ -40,12 +40,17 @@ type SecurityState struct {
 	SELinuxMode     string `json:"selinux_mode"`
 	SecureBoot      bool   `json:"secure_boot"`
 	FirewalldActive bool   `json:"firewalld_active"`
+	FIPSMode        bool   `json:"fips_mode"`
+	CryptoPolicy    string `json:"crypto_policy,omitempty"`
 	BootcImage      string `json:"bootc_image,omitempty"`
 }
 
-// Snapshot holds a point-in-time Fedora/Linux host inventory and posture snapshot.
+// Snapshot holds a point-in-time Linux host inventory and posture snapshot.
 type Snapshot struct {
 	Hostname            string        `json:"hostname"`
+	OSID                string        `json:"os_id,omitempty"`
+	OSIDLike            string        `json:"os_id_like,omitempty"`
+	PlatformID          string        `json:"platform_id,omitempty"`
 	OSFamily            string        `json:"os_family"`
 	OSMarketingName     string        `json:"os_marketing_name"`
 	OSVersion           string        `json:"os_version"`
@@ -98,10 +103,10 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 		modelName = "Linux Workstation"
 	}
 
-	osFamily := "Linux"
-	if id := osRel["ID"]; id != "" {
-		osFamily = strings.ToUpper(id[:1]) + id[1:]
-	}
+	osID := strings.ToLower(strings.TrimSpace(osRel["ID"]))
+	osIDLike := strings.TrimSpace(osRel["ID_LIKE"])
+	platformID := strings.TrimSpace(osRel["PLATFORM_ID"])
+	osFamily := normalizeOSFamily(osID)
 	osMarketing := osRel["PRETTY_NAME"]
 	if osMarketing == "" {
 		osMarketing = "Linux"
@@ -121,6 +126,9 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 
 	return Snapshot{
 		Hostname:            hostname,
+		OSID:                osID,
+		OSIDLike:            osIDLike,
+		PlatformID:          platformID,
 		OSFamily:            osFamily,
 		OSMarketingName:     osMarketing,
 		OSVersion:           osVersion,
@@ -138,6 +146,8 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 			SELinuxMode:     c.detectSELinux(ctx),
 			SecureBoot:      c.detectSecureBoot(),
 			FirewalldActive: c.detectFirewalld(ctx),
+			FIPSMode:        c.detectFIPSMode(),
+			CryptoPolicy:    c.detectCryptoPolicy(ctx),
 			BootcImage:      c.detectBootcImage(ctx),
 		},
 	}
@@ -229,6 +239,40 @@ func (c *Collector) detectSecureBoot() bool {
 func (c *Collector) detectFirewalld(ctx context.Context) bool {
 	out, err := c.Runner.Run(ctx, "systemctl", "is-active", "firewalld")
 	return err == nil && strings.TrimSpace(string(out)) == "active"
+}
+
+func (c *Collector) detectFIPSMode() bool {
+	return readTrimmed(filepath.Join(c.Root, "proc/sys/crypto/fips_enabled")) == "1"
+}
+
+func (c *Collector) detectCryptoPolicy(ctx context.Context) string {
+	if out, err := c.Runner.Run(ctx, "update-crypto-policies", "--show"); err == nil {
+		if policy := strings.TrimSpace(string(out)); policy != "" {
+			return policy
+		}
+	}
+	return readTrimmed(filepath.Join(c.Root, "etc/crypto-policies/state/current"))
+}
+
+func normalizeOSFamily(id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "":
+		return "Linux"
+	case "rhel":
+		return "RHEL"
+	case "fedora":
+		return "Fedora"
+	case "rocky":
+		return "Rocky"
+	case "almalinux":
+		return "AlmaLinux"
+	case "centos":
+		return "CentOS"
+	case "ol":
+		return "OracleLinux"
+	default:
+		return strings.ToUpper(id[:1]) + id[1:]
+	}
 }
 
 func (c *Collector) detectBootcImage(ctx context.Context) string {

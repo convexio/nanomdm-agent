@@ -119,6 +119,7 @@ func (c *Client) SignDetached(body []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("init pkcs7: %w", err)
 	}
+	sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA256)
 	if err := sd.AddSigner(c.Identity.Cert, c.Identity.Key, pkcs7.SignerInfoConfig{}); err != nil {
 		return "", fmt.Errorf("add pkcs7 signer: %w", err)
 	}
