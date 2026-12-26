@@ -447,11 +447,18 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if snap.PlatformID != "" {
 		fmt.Printf("Platform ID:        %s\n", snap.PlatformID)
 	}
+	if snap.DesktopVariant != "" {
+		fmt.Printf("Desktop Variant:    %s\n", snap.DesktopVariant)
+	}
 	if snap.Security.BootcImage != "" {
 		fmt.Printf("Bootc Image:        %s\n", snap.Security.BootcImage)
 	}
-	fmt.Printf("Security:           LUKS=%t SELinux=%s SecureBoot=%t Firewalld=%t FIPS=%t\n",
-		snap.Security.LUKSEnabled, snap.Security.SELinuxMode, snap.Security.SecureBoot, snap.Security.FirewalldActive, snap.Security.FIPSMode)
+	fwSummary := fmt.Sprintf("%t", snap.Security.FirewallActive)
+	if snap.Security.FirewallBackend != "" {
+		fwSummary += "(" + snap.Security.FirewallBackend + ")"
+	}
+	fmt.Printf("Security:           LUKS=%t LSM=%s SecureBoot=%t Firewall=%s FIPS=%t\n",
+		snap.Security.LUKSEnabled, snap.Security.LSM, snap.Security.SecureBoot, fwSummary, snap.Security.FIPSMode)
 	if snap.Security.CryptoPolicy != "" {
 		fmt.Printf("Crypto Policy:      %s\n", snap.Security.CryptoPolicy)
 	}
