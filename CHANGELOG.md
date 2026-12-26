@@ -4,6 +4,10 @@ All notable changes to `nanomdm-agent` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Native Syncthing DDM configuration actuator (`com.apple.configuration.x-linux.syncthing`, `internal/syncthing/`): non-destructive reconciliation of Syncthing options, GUI bind address, canonical peer devices, declared folder memberships, and additive symlink-safe `.stignore` entries (`O_NOFOLLOW` + UID/GID ownership), preserving personal folders, certificates, and API keys.
+- Self-healing Syncthing drift reconciliation on every `sync` tick (even when KMFDDM `DeclarationsToken` is unchanged) and KMFDDM `device.x-linux.syncthing-*` status telemetry (`syncthing-device-id`, `syncthing-version`, `syncthing-running`, `syncthing-connected-peers`, `syncthing-folder-count`, `syncthing-folder-errors`).
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
