@@ -160,6 +160,7 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 		challenge = secret
 	}
 	keyBits := *scepKeyBits
+	var embeddedEscrowCertDER []byte
 
 	if *profilePath != "" {
 		var (
@@ -195,6 +196,9 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 		}
 		if ep.SCEPKeySize > keyBits {
 			keyBits = ep.SCEPKeySize
+		}
+		if _, certDER, escrowErr := config.ParseEscrowProfile(raw); escrowErr == nil && len(certDER) > 0 {
+			embeddedEscrowCertDER = certDER
 		}
 	} else if *requireSigned {
 		return errors.New("--require-signed requires --profile")
@@ -278,6 +282,13 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err := config.Save(cfg); err != nil {
 		return err
 	}
+	if len(embeddedEscrowCertDER) > 0 {
+		if escrowCert, certErr := luks.ParseCertificate(embeddedEscrowCertDER); certErr == nil {
+			if saveErr := luks.SaveEscrowCert(cfg.StateDir, escrowCert); saveErr != nil {
+				logger.Warn("failed to save embedded escrow certificate", "err", saveErr)
+			}
+		}
+	}
 	logger.Info("enrollment complete",
 		"udid", cfg.UDID,
 		"serial", cfg.SerialNumber,
@@ -297,6 +308,15 @@ func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
 		if err := cmdSync(ctx, logger, []string{"--state-dir", cfg.StateDir}); err != nil {
 			logger.Warn("initial post-enrollment sync failed", "err", err)
 		}
+		_, certErr := luks.LoadEscrowCert(cfg.StateDir)
+		_, escrowMeta, _ := luks.LoadEscrow(cfg.StateDir)
+		escrowReady := snap.Security.LUKSEnabled && certErr == nil && escrowMeta == nil
+		logger.Info("activation complete",
+			"luks_enabled", snap.Security.LUKSEnabled,
+			"escrow_cert_present", certErr == nil,
+			"luks_escrowed", escrowMeta != nil,
+			"luks_escrow_ready", escrowReady,
+		)
 	}
 	return nil
 }
@@ -307,19 +327,23 @@ func cmdEnrollGUI(ctx context.Context, args []string) error {
 	topic := fs.String("topic", "", "synthetic Linux MDM topic override")
 	requireSigned := fs.Bool("require-signed", false, "require a cryptographically signed and trusted .mobileconfig profile")
 	force := fs.Bool("force", false, "allow overwriting an existing enrollment")
+	escrowLUKS := fs.Bool("escrow-luks", false, "always prompt to escrow a LUKS2 recovery key after enrollment")
+	allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "allow http:// profile URLs (development/testing only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	var profilePath string
+	var target string
 	if fs.NArg() > 0 {
-		profilePath = fs.Arg(0)
+		target = fs.Arg(0)
 	}
 	return desktop.RunEnrollGUI(ctx, desktop.Options{
-		ProfilePath:   profilePath,
-		StateDir:      *stateDir,
-		Topic:         *topic,
-		RequireSigned: *requireSigned,
-		Force:         *force,
+		ProfilePath:       target,
+		StateDir:          *stateDir,
+		Topic:             *topic,
+		RequireSigned:     *requireSigned,
+		Force:             *force,
+		EscrowLUKS:        *escrowLUKS,
+		AllowInsecureHTTP: *allowInsecureHTTP,
 	})
 }
 
@@ -565,7 +589,7 @@ func cmdLUKSEscrow(ctx context.Context, logger *slog.Logger, args []string) erro
 	mapper := fs.String("mapper", "", "active dm-crypt mapper name (for volume-key rotation)")
 	escrowCertPath := fs.String("escrow-cert", "", "path to PEM or DER escrow certificate")
 	profilePath := fs.String("profile", "", "path to Apple FDERecoveryKeyEscrow .mobileconfig profile")
-	unlockKeyFile := fs.String("unlock-key-file", "", "optional existing LUKS passphrase/keyfile path")
+	unlockKeyFile := fs.String("unlock-key-file", "", "optional existing LUKS passphrase/keyfile path (or '-' for stdin)")
 	syncAfter := fs.Bool("sync", true, "run a forced DDM status report after escrow if enrolled")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -608,7 +632,13 @@ func cmdLUKSEscrow(ctx context.Context, logger *slog.Logger, args []string) erro
 	}
 
 	var unlockKey []byte
-	if *unlockKeyFile != "" {
+	if *unlockKeyFile == "-" {
+		secret, err := readSecretInput("-")
+		if err != nil {
+			return fmt.Errorf("read unlock passphrase from stdin: %w", err)
+		}
+		unlockKey = []byte(secret)
+	} else if *unlockKeyFile != "" {
 		raw, err := os.ReadFile(*unlockKeyFile)
 		if err != nil {
 			return fmt.Errorf("read unlock key file: %w", err)
