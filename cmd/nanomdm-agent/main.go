@@ -1,0 +1,471 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/config"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/ddm"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/identity"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/platform"
+	"github.com/google/uuid"
+)
+
+var (
+	version = "0.1.0-dev"
+	commit  = "dev"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 {
+		printUsage()
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	var err error
+	switch args[0] {
+	case "version", "--version", "-v":
+		fmt.Printf("%s (%s)\n", version, commit)
+		return 0
+	case "help", "--help", "-h":
+		printUsage()
+		return 0
+	case "enroll":
+		err = cmdEnroll(ctx, logger, args[1:])
+	case "sync":
+		err = cmdSync(ctx, logger, args[1:])
+	case "daemon":
+		err = cmdDaemon(ctx, logger, args[1:])
+	case "status":
+		err = cmdStatus(ctx, args[1:])
+	case "unenroll":
+		err = cmdUnenroll(ctx, logger, args[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n", args[0])
+		printUsage()
+		return 2
+	}
+
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return 130
+		}
+		logger.Error("command failed", "cmd", args[0], "err", err)
+		return 1
+	}
+	return 0
+}
+
+func printUsage() {
+	fmt.Fprintln(os.Stderr, `nanomdm-agent — Linux MDM & DDM client for NanoMDM + KMFDDM
+
+Usage:
+  nanomdm-agent <command> [flags]
+
+Commands:
+  enroll     Enroll host via SCEP and send Authenticate + TokenUpdate to NanoMDM
+  sync       Drain queued MDM commands and reconcile KMFDDM declarations once
+  daemon     Run periodic sync loop until SIGINT/SIGTERM
+  status     Print enrollment, certificate, DDM convergence, and posture status
+  unenroll   Send CheckOut check-in to NanoMDM
+  version    Print version and commit`)
+}
+
+func cmdEnroll(ctx context.Context, logger *slog.Logger, args []string) error {
+	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
+	profilePath := fs.String("profile", "", "path to Apple enroll.mobileconfig profile")
+	serverURL := fs.String("server-url", "", "NanoMDM /mdm URL")
+	checkInURL := fs.String("checkin-url", "", "NanoMDM /checkin URL (defaults to server-url)")
+	scepURL := fs.String("scep-url", "", "SCEP server URL")
+	scepChallenge := fs.String("scep-challenge", "", "SCEP enrollment challenge")
+	scepKeyBits := fs.Int("scep-key-bits", 2048, "RSA key size for SCEP enrollment")
+	topic := fs.String("topic", config.DefaultLinuxTopic, "synthetic Linux MDM topic (avoid Apple APNs topic)")
+	caFile := fs.String("ca-file", "", "optional custom CA PEM file for HTTPS")
+	signMessage := fs.Bool("sign-message", true, "authenticate with Mdm-Signature CMS header")
+	useMTLS := fs.Bool("use-mtls", false, "also present identity cert over TLS (mTLS)")
+	managedRoot := fs.String("managed-root", "/", "root directory for applied declarative configs")
+	udidFlag := fs.String("udid", "", "override device UDID")
+	serialFlag := fs.String("serial", "", "override device serial number")
+	pollInterval := fs.Duration("poll-interval", config.DefaultPollInterval, "daemon poll interval")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg := &config.Config{
+		ServerURL:    *serverURL,
+		CheckInURL:   *checkInURL,
+		SCEPURL:      *scepURL,
+		Topic:        *topic,
+		SignMessage:  *signMessage,
+		UseMTLS:      *useMTLS,
+		CAFile:       *caFile,
+		StateDir:     *stateDir,
+		ManagedRoot:  *managedRoot,
+		PollInterval: *pollInterval,
+	}
+	challenge := *scepChallenge
+	keyBits := *scepKeyBits
+
+	if *profilePath != "" {
+		raw, err := os.ReadFile(*profilePath)
+		if err != nil {
+			return fmt.Errorf("read mobileconfig: %w", err)
+		}
+		ep, err := config.ParseMobileConfig(raw)
+		if err != nil {
+			return err
+		}
+		if cfg.ServerURL == "" {
+			cfg.ServerURL = ep.ServerURL
+		}
+		if cfg.CheckInURL == "" {
+			cfg.CheckInURL = ep.CheckInURL
+		}
+		if cfg.SCEPURL == "" {
+			cfg.SCEPURL = ep.SCEPURL
+		}
+		if challenge == "" {
+			challenge = ep.SCEPChallenge
+		}
+		if ep.SCEPKeySize > keyBits {
+			keyBits = ep.SCEPKeySize
+		}
+	}
+
+	if cfg.ServerURL == "" {
+		return errors.New("server-url (or --profile) is required")
+	}
+	if cfg.SCEPURL == "" {
+		return errors.New("scep-url (or --profile with com.apple.security.scep) is required")
+	}
+
+	hostID := identity.ResolveHostIdentity("/")
+	cfg.UDID = hostID.UDID
+	if *udidFlag != "" {
+		cfg.UDID = *udidFlag
+	}
+	cfg.SerialNumber = hostID.SerialNumber
+	if *serialFlag != "" {
+		cfg.SerialNumber = *serialFlag
+	}
+
+	scepHTTP, err := identity.NewHTTPClient(cfg.CAFile, nil)
+	if err != nil {
+		return err
+	}
+	logger.Info("enrolling identity certificate via SCEP", "scep_url", cfg.SCEPURL, "udid", cfg.UDID)
+	id, err := identity.EnrollSCEP(ctx, identity.SCEPOptions{
+		ServerURL:  cfg.SCEPURL,
+		Challenge:  challenge,
+		CommonName: cfg.UDID,
+		KeyBits:    keyBits,
+		HTTPClient: scepHTTP,
+	})
+	if err != nil {
+		return fmt.Errorf("SCEP enrollment: %w", err)
+	}
+	if err := identity.Save(cfg.StateDir, id); err != nil {
+		return err
+	}
+
+	pushToken := make([]byte, 32)
+	if _, err := rand.Read(pushToken); err != nil {
+		return err
+	}
+	cfg.PushMagic = strings.ToUpper(uuid.NewString())
+	cfg.PushTokenHex = hex.EncodeToString(pushToken)
+
+	var mtlsID *identity.Identity
+	if cfg.UseMTLS {
+		mtlsID = id
+	}
+	mdmHTTP, err := identity.NewHTTPClient(cfg.CAFile, mtlsID)
+	if err != nil {
+		return err
+	}
+	client := mdmclient.New(cfg.ServerURL, cfg.EffectiveCheckInURL(), cfg.SignMessage, id, mdmHTTP)
+	snap := platform.NewCollector("/", nil).Collect(ctx)
+
+	if err := client.Authenticate(ctx, &mdmclient.AuthenticateRequest{
+		UDID:         cfg.UDID,
+		Topic:        cfg.Topic,
+		SerialNumber: cfg.SerialNumber,
+		OSVersion:    snap.OSVersion,
+		BuildVersion: snap.BuildVersion,
+		ProductName:  snap.ProductName,
+		ModelName:    snap.ModelName,
+	}); err != nil {
+		return fmt.Errorf("Authenticate check-in: %w", err)
+	}
+
+	if err := client.TokenUpdate(ctx, &mdmclient.TokenUpdateRequest{
+		UDID:      cfg.UDID,
+		Topic:     cfg.Topic,
+		PushMagic: cfg.PushMagic,
+		Token:     pushToken,
+	}); err != nil {
+		return fmt.Errorf("TokenUpdate check-in: %w", err)
+	}
+
+	if err := config.Save(cfg); err != nil {
+		return err
+	}
+	logger.Info("enrollment complete",
+		"udid", cfg.UDID,
+		"serial", cfg.SerialNumber,
+		"topic", cfg.Topic,
+		"cert_sha256", id.SHA256Hex(),
+		"state_dir", cfg.StateDir,
+	)
+	return nil
+}
+
+func cmdSync(ctx context.Context, logger *slog.Logger, args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
+	forceDDM := fs.Bool("force-ddm", false, "force full DDM sync and status report even if tokens match")
+	skipDDM := fs.Bool("skip-ddm", false, "only drain MDM command queue, skip DDM sync")
+	allowDestructive := fs.Bool("allow-destructive", false, "allow DeviceLock/RestartDevice/ShutDownDevice")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return runSyncOnce(ctx, logger, *stateDir, *forceDDM, *skipDDM, *allowDestructive)
+}
+
+func cmdDaemon(ctx context.Context, logger *slog.Logger, args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
+	pollOverride := fs.Duration("poll-interval", 0, "override poll interval")
+	allowDestructive := fs.Bool("allow-destructive", false, "allow DeviceLock/RestartDevice/ShutDownDevice")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*stateDir)
+	if err != nil {
+		return err
+	}
+	interval := cfg.EffectivePollInterval()
+	if *pollOverride > 0 {
+		interval = *pollOverride
+	}
+
+	logger.Info("starting nanomdm-agent daemon", "udid", cfg.UDID, "poll_interval", interval.String())
+	if err := runSyncOnce(ctx, logger, *stateDir, true, false, *allowDestructive || cfg.AllowDestructive); err != nil {
+		logger.Warn("initial sync failed", "err", err)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Info("shutting down daemon")
+			return ctx.Err()
+		case <-ticker.C:
+			if err := runSyncOnce(ctx, logger, *stateDir, false, false, *allowDestructive || cfg.AllowDestructive); err != nil {
+				logger.Warn("periodic sync failed", "err", err)
+			}
+		}
+	}
+}
+
+func runSyncOnce(ctx context.Context, logger *slog.Logger, stateDir string, forceDDM, skipDDM, allowDestructive bool) error {
+	cfg, err := config.Load(stateDir)
+	if err != nil {
+		return err
+	}
+	id, err := identity.Load(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	var mtlsID *identity.Identity
+	if cfg.UseMTLS {
+		mtlsID = id
+	}
+	httpClient, err := identity.NewHTTPClient(cfg.CAFile, mtlsID)
+	if err != nil {
+		return err
+	}
+	client := mdmclient.New(cfg.ServerURL, cfg.EffectiveCheckInURL(), cfg.SignMessage, id, httpClient)
+	collector := platform.NewCollector("/", nil)
+	actuator := platform.NewActuator(cfg.EffectiveManagedRoot(), nil)
+	ddmEngine := &ddm.Engine{
+		UDID:         cfg.UDID,
+		SerialNumber: cfg.SerialNumber,
+		AgentVersion: version,
+		StateDir:     cfg.StateDir,
+		Client:       client,
+		Collector:    collector,
+		Actuator:     actuator,
+		Logger:       logger,
+	}
+
+	ddmSyncedViaCommand := false
+	handler := &platform.CommandHandler{
+		UDID:             cfg.UDID,
+		SerialNumber:     cfg.SerialNumber,
+		IdentityCert:     id.Cert,
+		Collector:        collector,
+		Actuator:         actuator,
+		AllowDestructive: allowDestructive || cfg.AllowDestructive,
+		OnDDMSync: func(ctx context.Context, tokensJSON []byte) error {
+			res, err := ddmEngine.Sync(ctx, tokensJSON, forceDDM)
+			if err != nil {
+				return err
+			}
+			ddmSyncedViaCommand = true
+			logger.Info("ddm sync triggered by MDM command",
+				"declarations_token", res.DeclarationsToken,
+				"changed", res.Changed,
+				"applied", res.AppliedCount,
+				"removed", res.RemovedCount,
+				"errors", res.ErrorCount,
+			)
+			return nil
+		},
+	}
+
+	// Drain MDM command queue starting with Status: Idle.
+	report := map[string]any{
+		"UDID":   cfg.UDID,
+		"Status": "Idle",
+	}
+	const maxCommandsPerSync = 64
+	processed := 0
+	for i := 0; i < maxCommandsPerSync; i++ {
+		cmd, err := client.ReportAndFetch(ctx, report)
+		if err != nil {
+			return fmt.Errorf("mdm command poll: %w", err)
+		}
+		if cmd == nil {
+			break
+		}
+		processed++
+		logger.Info("processing MDM command", "command_uuid", cmd.CommandUUID, "request_type", cmd.RequestType())
+		report = handler.Handle(ctx, cmd)
+	}
+	logger.Info("mdm command queue drained", "processed", processed)
+
+	// Proactive DDM sync (no APNs needed).
+	if !skipDDM && !ddmSyncedViaCommand {
+		res, err := ddmEngine.Sync(ctx, nil, forceDDM)
+		if err != nil {
+			return fmt.Errorf("ddm sync: %w", err)
+		}
+		logger.Info("ddm sync complete",
+			"declarations_token", res.DeclarationsToken,
+			"changed", res.Changed,
+			"applied", res.AppliedCount,
+			"removed", res.RemovedCount,
+			"errors", res.ErrorCount,
+		)
+	}
+	return nil
+}
+
+func cmdStatus(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
+	format := fs.String("o", "table", "output format: table|json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*stateDir)
+	if err != nil {
+		return err
+	}
+	id, err := identity.Load(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	st, err := ddm.LoadState(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	snap := platform.NewCollector("/", nil).Collect(ctx)
+
+	out := map[string]any{
+		"udid":               cfg.UDID,
+		"serial_number":      cfg.SerialNumber,
+		"server_url":         cfg.ServerURL,
+		"topic":              cfg.Topic,
+		"cert_sha256":        id.SHA256Hex(),
+		"cert_not_after":     id.Cert.NotAfter,
+		"declarations_token": st.DeclarationsToken,
+		"last_ddm_sync":      st.LastSync,
+		"applied_count":      len(st.Applied),
+		"applied":            st.Applied,
+		"host":               snap,
+	}
+
+	if *format == "json" {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	fmt.Printf("UDID:               %s\n", cfg.UDID)
+	fmt.Printf("Serial:             %s\n", cfg.SerialNumber)
+	fmt.Printf("ServerURL:          %s\n", cfg.ServerURL)
+	fmt.Printf("Topic:              %s\n", cfg.Topic)
+	fmt.Printf("Cert SHA-256:       %s\n", id.SHA256Hex())
+	fmt.Printf("Cert Expires:       %s\n", id.Cert.NotAfter.Format(time.RFC3339))
+	fmt.Printf("DeclarationsToken:  %s\n", st.DeclarationsToken)
+	fmt.Printf("Applied Decl Count: %d\n", len(st.Applied))
+	fmt.Printf("OS:                 %s (%s)\n", snap.OSMarketingName, snap.Kernel)
+	fmt.Printf("Security:           LUKS=%t SELinux=%s SecureBoot=%t Firewalld=%t\n",
+		snap.Security.LUKSEnabled, snap.Security.SELinuxMode, snap.Security.SecureBoot, snap.Security.FirewalldActive)
+	return nil
+}
+
+func cmdUnenroll(ctx context.Context, logger *slog.Logger, args []string) error {
+	fs := flag.NewFlagSet("unenroll", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", config.DefaultStateDir, "agent state directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*stateDir)
+	if err != nil {
+		return err
+	}
+	id, err := identity.Load(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	var mtlsID *identity.Identity
+	if cfg.UseMTLS {
+		mtlsID = id
+	}
+	httpClient, err := identity.NewHTTPClient(cfg.CAFile, mtlsID)
+	if err != nil {
+		return err
+	}
+	client := mdmclient.New(cfg.ServerURL, cfg.EffectiveCheckInURL(), cfg.SignMessage, id, httpClient)
+	if err := client.CheckOut(ctx, cfg.UDID, cfg.Topic); err != nil {
+		return fmt.Errorf("CheckOut check-in: %w", err)
+	}
+	logger.Info("CheckOut sent successfully", "udid", cfg.UDID)
+	return nil
+}

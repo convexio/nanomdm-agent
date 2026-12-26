@@ -1,0 +1,34 @@
+[tools]
+go = "1.27"
+
+[tasks.lint]
+description = "Run gofmt check and go vet"
+run = """
+set -eu
+unformatted="$(gofmt -l .)"
+if [ -n "$unformatted" ]; then
+  echo "Unformatted Go files:" >&2
+  echo "$unformatted" >&2
+  exit 1
+fi
+go vet ./...
+"""
+
+[tasks.test]
+description = "Run Go unit and integration tests with race detector"
+run = "go test -race -count=1 ./..."
+
+[tasks.build]
+description = "Build static Linux amd64 binary"
+run = """
+set -eu
+mkdir -p dist
+sha="$(git rev-parse --short=12 HEAD 2>/dev/null || echo dev)"
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags="-s -w -X main.version=0.1.0-dev -X main.commit=${sha}" \
+  -o dist/nanomdm-agent ./cmd/nanomdm-agent
+"""
+
+[tasks.check]
+description = "Full local CI parity check"
+depends = ["lint", "test", "build"]

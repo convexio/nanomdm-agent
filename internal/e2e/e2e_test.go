@@ -1,0 +1,516 @@
+package e2e_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/ddm"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/identity"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/mdmclient"
+	"afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/nanomdm-agent/internal/platform"
+
+	"github.com/alexedwards/flow"
+	kitlog "github.com/go-kit/kit/log"
+	kmfddm "github.com/jessepeterson/kmfddm/ddm"
+	kmfhttp "github.com/jessepeterson/kmfddm/http/ddm"
+	kmfstore "github.com/jessepeterson/kmfddm/storage"
+	kmfinmem "github.com/jessepeterson/kmfddm/storage/inmem"
+	kmfshard "github.com/jessepeterson/kmfddm/storage/shard"
+	"github.com/micromdm/nanolib/log"
+	"github.com/micromdm/nanomdm/certverify"
+	"github.com/micromdm/nanomdm/cryptoutil"
+	"github.com/micromdm/nanomdm/http/authproxy"
+	httpmdm "github.com/micromdm/nanomdm/http/mdm"
+	nanomdm "github.com/micromdm/nanomdm/mdm"
+	"github.com/micromdm/nanomdm/service/certauth"
+	"github.com/micromdm/nanomdm/service/dmhook"
+	nanosvc "github.com/micromdm/nanomdm/service/nanomdm"
+	nanoinmem "github.com/micromdm/nanomdm/storage/inmem"
+	scepdepot "github.com/micromdm/scep/v2/depot"
+	scepfile "github.com/micromdm/scep/v2/depot/file"
+	scepserver "github.com/micromdm/scep/v2/server"
+)
+
+type fakeRunner struct {
+	outputs map[string][]byte
+}
+
+func (f fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	key := name + " " + strings.Join(args, " ")
+	if out, ok := f.outputs[key]; ok {
+		return out, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func TestEndToEndScepNanoMDMKMFDDMAndAuthProxy(t *testing.T) {
+	ctx := context.Background()
+	const (
+		udid          = "A1B2C3D4-E5F6-47A8-B9C0-112233445566"
+		serial        = "PF4FEDORA01"
+		scepChallenge = "poc-scep-challenge"
+		linuxTopic    = "com.convexio.linux.poll"
+	)
+
+	// 1. Start real SCEP server with a freshly generated CA in a temp depot.
+	depotDir := t.TempDir()
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	caKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(caKey)})
+	if err := os.WriteFile(filepath.Join(depotDir, "ca.key"), caKeyPEM, 0o600); err != nil {
+		t.Fatalf("write ca.key: %v", err)
+	}
+	caTmpl := scepdepot.NewCACert(
+		scepdepot.WithYears(1),
+		scepdepot.WithCommonName("Convexio Test MDM CA"),
+		scepdepot.WithOrganization("Convexio Test"),
+		scepdepot.WithCountry("DE"),
+	)
+	caDER, err := caTmpl.SelfSign(rand.Reader, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("SelfSign CA: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate CA: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caCert.Raw})
+	if err := os.WriteFile(filepath.Join(depotDir, "ca.pem"), caPEM, 0o644); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+	fd, err := scepfile.NewFileDepot(depotDir)
+	if err != nil {
+		t.Fatalf("NewFileDepot: %v", err)
+	}
+	signer := scepserver.StaticChallengeMiddleware(
+		scepChallenge,
+		scepserver.SignCSRAdapter(scepdepot.NewSigner(fd, scepdepot.WithValidityDays(365))),
+	)
+	scepSvc, err := scepserver.NewService(caCert, caKey, signer)
+	if err != nil {
+		t.Fatalf("scep NewService: %v", err)
+	}
+	scepEndpoints := scepserver.MakeServerEndpoints(scepSvc)
+	scepSrv := httptest.NewServer(scepserver.MakeHTTPHandler(scepEndpoints, scepSvc, kitlog.NewNopLogger()))
+	defer scepSrv.Close()
+
+	// 2. Start real KMFDDM HTTP server (in-memory store + dynamic shard storage).
+	kmfInMem := kmfinmem.New(sha256.New)
+	ddmStore := kmfstore.NewJSONAdapt(kmfstore.NewMulti(kmfshard.NewShardStorage(), kmfInMem), sha256.New)
+	kmfMux := flow.New()
+	kmfMux.Handle("/tokens", kmfhttp.TokensOrDeclarationItemsHandler(ddmStore, true, log.NopLogger), "GET")
+	kmfMux.Handle("/declaration-items", kmfhttp.TokensOrDeclarationItemsHandler(ddmStore, false, log.NopLogger), "GET")
+	kmfMux.Handle("/declaration/:type/:id", http.StripPrefix("/declaration/", kmfhttp.DeclarationHandler(ddmStore, log.NopLogger)), "GET")
+	kmfMux.Handle("/status", kmfhttp.NewStatusReportHandler(kmfstore.NewStatusStoreHandler(kmfInMem, log.NopLogger), log.NopLogger), "PUT")
+	kmfSrv := httptest.NewServer(kmfMux)
+	defer kmfSrv.Close()
+
+	// 3. Start internal config bundle server behind NanoMDM /authproxy/.
+	dconfTarGz := buildTestTarGz(t, map[string]string{
+		"10-lockscreen": "[org/gnome/desktop/screensaver]\nlock-enabled=true\nidle-delay=uint32 300\n",
+	})
+	dconfSum := sha256.Sum256(dconfTarGz)
+	dconfSHA256 := hex.EncodeToString(dconfSum[:])
+
+	var authProxyHits atomic.Int32
+	bundleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-Enrollment-ID"); got != udid {
+			http.Error(w, fmt.Sprintf("unexpected X-Enrollment-ID: %q", got), http.StatusForbidden)
+			return
+		}
+		if r.URL.Path != "/fedora/dconf-lock.tar.gz" {
+			http.NotFound(w, r)
+			return
+		}
+		authProxyHits.Add(1)
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(dconfTarGz)
+	}))
+	defer bundleSrv.Close()
+
+	// 4. Start real NanoMDM server with SCEP CA verification, Mdm-Signature, certauth, dmhook -> KMFDDM, and /authproxy/.
+	nanoStore := nanoinmem.New()
+	dmHook, err := dmhook.New(kmfSrv.URL + "/")
+	if err != nil {
+		t.Fatalf("dmhook.New: %v", err)
+	}
+	coreSvc := nanosvc.New(nanoStore, nanosvc.WithDeclarativeManagement(dmHook))
+	authSvc := certauth.New(coreSvc, nanoStore)
+
+	verifier, err := certverify.NewPoolVerifier(caPEM, nil, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		t.Fatalf("NewPoolVerifier: %v", err)
+	}
+	wrapAuth := func(h http.Handler) http.Handler {
+		h = httpmdm.CertVerifyMiddleware(h, verifier, log.NopLogger)
+		h = httpmdm.CertExtractMdmSignatureMiddleware(h, httpmdm.MdmSignatureVerifierFunc(cryptoutil.VerifyMdmSignature))
+		return h
+	}
+
+	apHandler, err := authproxy.New(
+		bundleSrv.URL,
+		authproxy.WithHeaderFunc("X-Enrollment-ID", httpmdm.GetEnrollmentID),
+	)
+	if err != nil {
+		t.Fatalf("authproxy.New: %v", err)
+	}
+
+	nanoMux := http.NewServeMux()
+	nanoMux.Handle("/mdm", wrapAuth(httpmdm.CheckinAndCommandHandler(authSvc, log.NopLogger)))
+	nanoMux.Handle("/authproxy/", wrapAuth(
+		httpmdm.CertWithEnrollmentIDMiddleware(
+			http.StripPrefix("/authproxy/", apHandler),
+			certauth.HashCert,
+			nanoStore,
+			true,
+			log.NopLogger,
+		),
+	))
+	nanoSrv := httptest.NewServer(nanoMux)
+	defer nanoSrv.Close()
+
+	// 5. Enroll via real SCEP and perform Authenticate + TokenUpdate against real NanoMDM.
+	stateDir := t.TempDir()
+	enrolledID, err := identity.EnrollSCEP(ctx, identity.SCEPOptions{
+		ServerURL:  scepSrv.URL + "/scep",
+		Challenge:  scepChallenge,
+		CommonName: udid,
+		KeyBits:    2048,
+	})
+	if err != nil {
+		t.Fatalf("EnrollSCEP: %v", err)
+	}
+	if err := identity.Save(stateDir, enrolledID); err != nil {
+		t.Fatalf("identity.Save: %v", err)
+	}
+	reloadedID, err := identity.Load(stateDir)
+	if err != nil {
+		t.Fatalf("identity.Load: %v", err)
+	}
+
+	client := mdmclient.New(nanoSrv.URL+"/mdm", nanoSrv.URL+"/mdm", true, reloadedID, nanoSrv.Client())
+
+	// Prepare a fake Fedora sysroot for host telemetry + declarative actuators.
+	fakeRoot := t.TempDir()
+	writeFile(t, filepath.Join(fakeRoot, "etc/os-release"), `NAME="Fedora Linux"
+ID=fedora
+VERSION_ID=42
+VARIANT_ID=workstation
+PRETTY_NAME="Fedora Linux 42 (Workstation Edition)"
+`)
+	writeFile(t, filepath.Join(fakeRoot, "etc/hostname"), "fedora-lima-poc\n")
+	writeFile(t, filepath.Join(fakeRoot, "sys/class/dmi/id/sys_vendor"), "LENOVO\n")
+	writeFile(t, filepath.Join(fakeRoot, "sys/class/dmi/id/product_name"), "ThinkPad X1 Carbon\n")
+	writeFile(t, filepath.Join(fakeRoot, "sys/fs/selinux/enforce"), "1\n")
+	writeFile(t, filepath.Join(fakeRoot, "sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"), string([]byte{6, 0, 0, 0, 1}))
+
+	runner := fakeRunner{
+		outputs: map[string][]byte{
+			"uname -r":                       []byte("6.14.2-300.fc42.x86_64\n"),
+			"lsblk -rn -o TYPE":              []byte("disk\npart\ncrypt\n"),
+			"systemctl is-active firewalld":  []byte("active\n"),
+			"getenforce":                     []byte("Enforcing\n"),
+			"rpm -qa --qf %{NAME}\t%{EVR}\n": []byte("kernel-core\t6.14.2-300.fc42\nsystemd\t257.3-1.fc42\n"),
+		},
+	}
+	collector := platform.NewCollector(fakeRoot, runner)
+	managedRoot := t.TempDir()
+	actuator := platform.NewActuator(managedRoot, runner)
+
+	snap := collector.Collect(ctx)
+	if err := client.Authenticate(ctx, &mdmclient.AuthenticateRequest{
+		UDID:         udid,
+		Topic:        linuxTopic,
+		SerialNumber: serial,
+		OSVersion:    snap.OSVersion,
+		BuildVersion: snap.BuildVersion,
+		ProductName:  snap.ProductName,
+		ModelName:    snap.ModelName,
+	}); err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	pushToken := make([]byte, 32)
+	_, _ = rand.Read(pushToken)
+	if err := client.TokenUpdate(ctx, &mdmclient.TokenUpdateRequest{
+		UDID:      udid,
+		Topic:     linuxTopic,
+		PushMagic: "11111111-2222-3333-4444-555555555555",
+		Token:     pushToken,
+	}); err != nil {
+		t.Fatalf("TokenUpdate: %v", err)
+	}
+
+	// 6. Enqueue imperative MDM commands (DeviceInformation, SecurityInfo, InstalledApplicationList) and drain them.
+	enqueueRawCommand(t, ctx, nanoStore, udid, "cmd-devinfo-1", "DeviceInformation")
+	enqueueRawCommand(t, ctx, nanoStore, udid, "cmd-secinfo-2", "SecurityInfo")
+	enqueueRawCommand(t, ctx, nanoStore, udid, "cmd-apps-3", "InstalledApplicationList")
+
+	cmdHandler := &platform.CommandHandler{
+		UDID:         udid,
+		SerialNumber: serial,
+		IdentityCert: reloadedID.Cert,
+		Collector:    collector,
+		Actuator:     actuator,
+	}
+	report := map[string]any{"UDID": udid, "Status": "Idle"}
+	var handled []string
+	for i := 0; i < 10; i++ {
+		cmd, err := client.ReportAndFetch(ctx, report)
+		if err != nil {
+			t.Fatalf("ReportAndFetch iteration %d: %v", i, err)
+		}
+		if cmd == nil {
+			break
+		}
+		handled = append(handled, cmd.RequestType())
+		report = cmdHandler.Handle(ctx, cmd)
+	}
+	if len(handled) != 3 {
+		t.Fatalf("handled %d commands (%v), want 3", len(handled), handled)
+	}
+
+	// 7. Seed real KMFDDM declarations (activation + /authproxy/ data asset + services.configuration-files + x-linux.file).
+	mustStoreDecl(t, ctx, kmfInMem, "fedora-dconf-asset", "com.apple.asset.data", map[string]any{
+		"Reference": map[string]any{
+			"DataURL":      nanoSrv.URL + "/authproxy/fedora/dconf-lock.tar.gz",
+			"ContentType":  "application/gzip",
+			"Hash-SHA-256": dconfSHA256,
+		},
+		"Authentication": map[string]any{"Type": "MDM"},
+	})
+	mustStoreDecl(t, ctx, kmfInMem, "fedora-dconf-cfg", "com.apple.configuration.services.configuration-files", map[string]any{
+		"ServiceType":        "org.fedoraproject.dconf",
+		"DataAssetReference": "fedora-dconf-asset",
+	})
+	mustStoreDecl(t, ctx, kmfInMem, "fedora-banner-cfg", "com.apple.configuration.x-linux.file", map[string]any{
+		"Path":    "etc/nanomdm-agent/banner.txt",
+		"Content": "Managed by Convexio NanoMDM + KMFDDM\n",
+		"Mode":    "0644",
+	})
+	mustStoreDecl(t, ctx, kmfInMem, "fedora-base-act", "com.apple.activation.simple", map[string]any{
+		"StandardConfigurations": []string{"fedora-dconf-cfg", "fedora-banner-cfg"},
+		"Predicate":              "@property(shard) <= 100",
+	})
+	for _, declID := range []string{"fedora-dconf-asset", "fedora-dconf-cfg", "fedora-banner-cfg", "fedora-base-act"} {
+		if _, err := kmfInMem.StoreSetDeclaration(ctx, "fedora-workstation", declID); err != nil {
+			t.Fatalf("StoreSetDeclaration(%s): %v", declID, err)
+		}
+	}
+	if _, err := kmfInMem.StoreEnrollmentSet(ctx, udid, "fedora-workstation"); err != nil {
+		t.Fatalf("StoreEnrollmentSet: %v", err)
+	}
+
+	// 8. Run DDM sync against real NanoMDM -> KMFDDM -> /authproxy/.
+	ddmEngine := &ddm.Engine{
+		UDID:         udid,
+		SerialNumber: serial,
+		AgentVersion: "0.1.0-test",
+		StateDir:     stateDir,
+		Client:       client,
+		Collector:    collector,
+		Actuator:     actuator,
+	}
+	syncRes, err := ddmEngine.Sync(ctx, nil, false)
+	if err != nil {
+		t.Fatalf("ddmEngine.Sync: %v", err)
+	}
+	if !syncRes.Changed || syncRes.AppliedCount != 2 || syncRes.ErrorCount != 0 {
+		t.Fatalf("unexpected sync result: %+v", syncRes)
+	}
+	if authProxyHits.Load() != 1 {
+		t.Fatalf("expected 1 authenticated /authproxy/ hit, got %d", authProxyHits.Load())
+	}
+
+	// Verify applied files on disk.
+	dconfOut, err := os.ReadFile(filepath.Join(managedRoot, "etc/dconf/db/local.d/10-lockscreen"))
+	if err != nil || !strings.Contains(string(dconfOut), "lock-enabled=true") {
+		t.Fatalf("dconf file missing or wrong: err=%v content=%q", err, string(dconfOut))
+	}
+	bannerOut, err := os.ReadFile(filepath.Join(managedRoot, "etc/nanomdm-agent/banner.txt"))
+	if err != nil || !strings.Contains(string(bannerOut), "NanoMDM + KMFDDM") {
+		t.Fatalf("banner file missing or wrong: err=%v content=%q", err, string(bannerOut))
+	}
+
+	// Verify KMFDDM recorded declaration status and indexed custom device.x-linux.* status values!
+	declStatuses, err := kmfInMem.RetrieveDeclarationStatus(ctx, []string{udid})
+	if err != nil {
+		t.Fatalf("RetrieveDeclarationStatus: %v", err)
+	}
+	if len(declStatuses[udid]) < 4 {
+		t.Fatalf("expected >=4 declaration statuses in KMFDDM, got %d: %+v", len(declStatuses[udid]), declStatuses[udid])
+	}
+	for _, ds := range declStatuses[udid] {
+		if !ds.Active || ds.Valid != "valid" {
+			t.Errorf("declaration %s not active/valid in KMFDDM: %+v", ds.Identifier, ds)
+		}
+	}
+
+	vals, err := kmfInMem.RetrieveStatusValues(ctx, []string{udid}, ".StatusItems.device.x-linux.")
+	if err != nil {
+		t.Fatalf("RetrieveStatusValues: %v", err)
+	}
+	valMap := make(map[string]string)
+	for _, sv := range vals[udid] {
+		valMap[sv.Path] = sv.Value
+	}
+	if valMap[".StatusItems.device.x-linux.luks-enabled"] != "true" {
+		t.Errorf("expected luks-enabled=true in KMFDDM status_values, got %+v", valMap)
+	}
+	if valMap[".StatusItems.device.x-linux.selinux-mode"] != "enforcing" {
+		t.Errorf("expected selinux-mode=enforcing in KMFDDM status_values, got %+v", valMap)
+	}
+
+	// 9. Second sync with unchanged tokens must be a no-op (zero extra /authproxy/ fetches).
+	syncRes2, err := ddmEngine.Sync(ctx, nil, false)
+	if err != nil {
+		t.Fatalf("second ddmEngine.Sync: %v", err)
+	}
+	if syncRes2.Changed {
+		t.Fatalf("expected second sync to detect unchanged DeclarationsToken")
+	}
+	if authProxyHits.Load() != 1 {
+		t.Fatalf("expected cached declaration not to re-fetch /authproxy/, got %d hits", authProxyHits.Load())
+	}
+
+	// 10. Unassign set in KMFDDM and verify agent cleanly removes managed files!
+	if _, err := kmfInMem.RemoveEnrollmentSet(ctx, udid, "fedora-workstation"); err != nil {
+		t.Fatalf("RemoveEnrollmentSet: %v", err)
+	}
+	syncRes3, err := ddmEngine.Sync(ctx, nil, false)
+	if err != nil {
+		t.Fatalf("third ddmEngine.Sync (unassign): %v", err)
+	}
+	if syncRes3.RemovedCount < 2 {
+		t.Fatalf("expected removed declarations >= 2, got %+v", syncRes3)
+	}
+	if _, err := os.Stat(filepath.Join(managedRoot, "etc/nanomdm-agent/banner.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected banner.txt to be removed after set unassignment")
+	}
+
+	// 11. Verify certauth rejects a different CA-issued cert impersonating the same UDID!
+	impostorKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	_ = impostorKey
+	impostorID, err := identity.EnrollSCEP(ctx, identity.SCEPOptions{
+		ServerURL:  scepSrv.URL + "/scep",
+		Challenge:  scepChallenge,
+		CommonName: "impostor-host",
+		KeyBits:    2048,
+	})
+	if err != nil {
+		t.Fatalf("impostor EnrollSCEP: %v", err)
+	}
+	impostorClient := mdmclient.New(nanoSrv.URL+"/mdm", nanoSrv.URL+"/mdm", true, impostorID, nanoSrv.Client())
+	if _, err := impostorClient.ReportAndFetch(ctx, map[string]any{"UDID": udid, "Status": "Idle"}); err == nil {
+		t.Fatal("expected NanoMDM certauth to reject impostor cert for already-enrolled UDID")
+	}
+
+	// 12. Clean CheckOut.
+	if err := client.CheckOut(ctx, udid, linuxTopic); err != nil {
+		t.Fatalf("CheckOut: %v", err)
+	}
+}
+
+func enqueueRawCommand(t *testing.T, ctx context.Context, store *nanoinmem.InMem, udid, uuid, reqType string) {
+	t.Helper()
+	raw := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Command</key>
+	<dict>
+		<key>RequestType</key>
+		<string>%s</string>
+	</dict>
+	<key>CommandUUID</key>
+	<string>%s</string>
+</dict>
+</plist>`, reqType, uuid)
+	cmd, err := nanomdm.DecodeCommand([]byte(raw))
+	if err != nil {
+		t.Fatalf("DecodeCommand: %v", err)
+	}
+	if _, err := store.EnqueueCommand(ctx, []string{udid}, cmd); err != nil {
+		t.Fatalf("EnqueueCommand: %v", err)
+	}
+}
+
+func mustStoreDecl(t *testing.T, ctx context.Context, store *kmfinmem.InMem, id, typ string, payload map[string]any) {
+	t.Helper()
+	payloadRaw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	declBytes, err := json.Marshal(map[string]any{
+		"Identifier": id,
+		"Type":       typ,
+		"Payload":    json.RawMessage(payloadRaw),
+	})
+	if err != nil {
+		t.Fatalf("marshal declaration: %v", err)
+	}
+	d, err := kmfddm.ParseDeclaration(declBytes)
+	if err != nil {
+		t.Fatalf("ParseDeclaration: %v", err)
+	}
+	if _, err := store.StoreDeclaration(ctx, d); err != nil {
+		t.Fatalf("StoreDeclaration(%s): %v", id, err)
+	}
+}
+
+func buildTestTarGz(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, body := range files {
+		hdr := &tar.Header{
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tw.Close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gz.Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+}
