@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CI_KIT_RAW_URL: ${{ github.server_url }}/ops/ci-kit/raw/branch/main
+  CI_KIT_RAW_URL: "https://pkg.hf40.de/ops/ci-kit/raw/branch/main" # public-hygiene: allow
   OCI_REPO: "ghcr.io/convexio/nanomdm-agent"
   NFPM_VERSION: "2.45.0"
   NFPM_SHA256: "940f0c3ba8e2c9cc5669026a1c0c20453403b9c32ea4c66fd25426bcbe605a84"
@@ -32,7 +32,7 @@ jobs:
       image: docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
     steps:
       - name: Checkout repository
-        uses: ${{ github.server_url }}/ops/ci-kit/actions/git-checkout@v1
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/git-checkout@v1 # public-hygiene: allow
         with:
           token: ${{ github.token }}
 
@@ -184,7 +184,7 @@ jobs:
 
       - name: Announce release in Mattermost
         if: github.ref_type == 'tag' && secrets.MATTERMOST_RELEASES_WEBHOOK_URL != ''
-        uses: ${{ github.server_url }}/ops/ci-kit/actions/announce-release@v1
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/announce-release@v1 # public-hygiene: allow
         with:
           webhook_url: ${{ secrets.MATTERMOST_RELEASES_WEBHOOK_URL }}
           product: nanomdm-agent

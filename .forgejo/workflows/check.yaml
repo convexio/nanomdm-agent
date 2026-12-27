@@ -24,7 +24,7 @@ jobs:
       go_changed: ${{ steps.scope.outputs.go_changed }}
     steps:
       - name: Checkout repository
-        uses: ${{ github.server_url }}/ops/ci-kit/actions/git-checkout@v1
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/git-checkout@v1 # public-hygiene: allow
         with:
           token: ${{ github.token }}
           fetch_depth: "50"
@@ -34,7 +34,7 @@ jobs:
 
       - name: Plan verified-tree reuse
         id: verified_tree
-        uses: ${{ github.server_url }}/ops/ci-kit/actions/verified-tree-plan@v1
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/verified-tree-plan@v1 # public-hygiene: allow
         with:
           token: ${{ github.token }}
           ci_cache_url: ${{ vars.CI_CACHE_URL || '' }}
@@ -52,13 +52,27 @@ jobs:
     name: Secrets
     needs: [plan]
     if: needs.plan.outputs.skip_check != 'true'
-    uses: ops/ci-kit/.forgejo/workflows/secrets.yaml@v1
+    runs-on: ci-kata
+    container:
+      image: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    steps:
+      - name: Scan for secrets
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/secrets-scan@v1 # public-hygiene: allow
+        with:
+          token: ${{ github.token }}
 
   repo-check:
     name: Repo Check
     needs: [plan]
     if: needs.plan.outputs.skip_check != 'true'
-    uses: ops/ci-kit/.forgejo/workflows/repo-check.yaml@v1
+    runs-on: ci-kata
+    container:
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.5.4@sha256:66e47aef87cf55b4265baa9877b1fad3e22a7a48188427a24b808bc150214e94 # public-hygiene: allow
+    steps:
+      - name: Run repo check
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/repo-check@v1 # public-hygiene: allow
+        with:
+          token: ${{ github.token }}
 
   go-check:
     name: Go Lint, Test & Build
@@ -69,7 +83,7 @@ jobs:
       image: docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
     steps:
       - name: Checkout repository
-        uses: ${{ github.server_url }}/ops/ci-kit/actions/git-checkout@v1
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/git-checkout@v1 # public-hygiene: allow
         with:
           token: ${{ github.token }}
 
@@ -95,7 +109,7 @@ jobs:
     runs-on: ci-kata
     steps:
       - name: Record verified tree hint
-        uses: ${{ github.server_url }}/ops/ci-kit/actions/verified-tree-record@v1
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/verified-tree-record@v1 # public-hygiene: allow
         with:
           tree_sha: ${{ needs.plan.outputs.tree_sha }}
           ci_cache_url: ${{ vars.CI_CACHE_URL || '' }}
