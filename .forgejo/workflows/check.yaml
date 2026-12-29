@@ -67,7 +67,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true'
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.3@sha256:2a2c6182381d49dfb8e3314c6e3683e12a769c66d1d4142d4f29cef5c67dcde0 # public-hygiene: allow
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.4@sha256:d56860e49f9f502325856a655335626436468c11074a52f5caff40ba42948a62 # public-hygiene: allow
     steps:
       - name: Run repo check
         uses: https://pkg.hf40.de/ops/ci-kit/actions/repo-check@v1 # public-hygiene: allow
