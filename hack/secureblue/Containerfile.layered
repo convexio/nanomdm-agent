@@ -1,5 +1,5 @@
 # Example Containerfile layering nanomdm-agent onto a secureblue / bootc image.
-ARG BASE_IMAGE=ghcr.io/secureblue/securecore-main-hardened:latest
+ARG BASE_IMAGE=ghcr.io/secureblue/securecore-main-hardened:latest@sha256:0db2c7e7ebd97e64873456cd02dd135266885efccb725b743dc6532cba90f215
 ARG AGENT_IMAGE=ghcr.io/convexio/nanomdm-agent:0.1.0
 
 FROM ${AGENT_IMAGE} AS agent
