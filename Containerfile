@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Multi-purpose OCI image for nanomdm-agent:
 #   1. Standalone scratch binary (UID 10001)
 #   2. Single-line OCI layer for bootc / secureblue / Fedora Atomic / RHEL Image Mode:
